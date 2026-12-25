@@ -32,8 +32,9 @@ function id(value: unknown, pattern: RegExp, key: string) {
 }
 export const taskId = (v: unknown) => id(v, /^[a-z0-9][a-z0-9._-]{0,63}$/, 'taskId');
 export const decisionId = (v: unknown) => id(v, /^dec-[0-9]{8}-[a-f0-9]{8}$/, 'decisionId');
+export const worktreeKey = (v: unknown) => id(v, /^[a-f0-9]{16}$/, 'worktreeKey');
 export function taskKey(item: { worktreeKey: string; taskId: string }) {
-  return id(item.worktreeKey, /^[a-f0-9]{16}$/, 'worktreeKey') + '--' + taskId(item.taskId);
+  return worktreeKey(item.worktreeKey) + '--' + taskId(item.taskId);
 }
 export function handoffFields(data: Input) {
   return { mode: choice(data.mode, 'mode', ['delivery', 'exploration']), goal: text(data.goal, 'goal'),
@@ -41,11 +42,32 @@ export function handoffFields(data: Input) {
     escalateWhen: strings(data.escalateWhen, 'escalateWhen', 5, 200), doneWhen: strings(data.doneWhen, 'doneWhen', 5, 200) };
 }
 export function narrative(data: Input) {
+  const { criteriaChecks = [], howToVerify = '' } = data;
+  check(Array.isArray(criteriaChecks) && criteriaChecks.length <= 5, 'Invalid criteriaChecks');
+  const checks = criteriaChecks.map(item => {
+    check(item && typeof item === 'object' && !Array.isArray(item) &&
+      Object.keys(item).every(k => ['criterion', 'status', 'evidence'].includes(k)), 'Invalid criteriaChecks entry');
+    return { criterion: text(item.criterion, 'criterion', 200),
+      status: choice(item.status, 'criteria status', ['met', 'partial', 'unverified']),
+      ...(item.evidence === undefined || item.evidence === '' ? {} : { evidence: text(item.evidence, 'evidence', 140) }) };
+  });
+  check(new Set(checks.map(c => c.criterion)).size === checks.length, 'Duplicate criterion');
   return { status: choice(data.status, 'status', ['in_progress', 'blocked_on_decision', 'ready_for_review', 'paused', 'done']),
+    criteriaChecks: checks, howToVerify: howToVerify === '' ? '' : text(howToVerify, 'howToVerify', 140),
     goal: text(data.goal, 'goal', 120), nextActionForHuman: data.nextActionForHuman === '' ? '' :
       text(data.nextActionForHuman, 'nextActionForHuman', 140),
     doneSummary: strings(data.doneSummary, 'doneSummary', 3), risks: strings(data.risks, 'risks', 2),
     claimedChecks: strings(data.claimedChecks, 'claimedChecks', 3) };
+}
+export function reconcileCriteria(handoff: Handoff | undefined, card: Card) {
+  const required = handoff?.doneWhen ?? [];
+  const checks = card.narrative.criteriaChecks;
+  const matched = required.map(criterion => {
+    const match = checks.find(c => c.criterion === criterion);
+    return { ...(match ?? { criterion, status: 'unchecked' as const }), extra: false };
+  });
+  const extra = checks.filter(c => !required.includes(c.criterion)).map(c => ({ ...c, extra: true }));
+  return { criteriaStatus: [...matched, ...extra], unmatchedCount: matched.filter(c => c.status === 'unchecked').length };
 }
 export function decisionFields(data: Input) {
   const severity = choice(data.severity, 'severity', ['P0_blocking', 'P1_batch', 'P2_fyi']);
@@ -60,17 +82,21 @@ export function decisionFields(data: Input) {
     rationale: field('rationale', 200), impactScope: field('impactScope', 140),
     supersedesId: data.supersedesId === undefined ? undefined : decisionId(data.supersedesId) };
 }
-export function metricFields(data: Input) {
-  const recordedAt = text(data.recordedAt, 'recordedAt');
-  check(Number.isFinite(Date.parse(recordedAt)), 'Invalid recordedAt');
-  return { schemaVersion: 1 as const, recordedAt, cohort: choice(data.cohort, 'cohort', ['baseline', 'treatment']),
-    taskId: taskId(data.taskId), size: choice(data.size, 'size', ['S', 'M', 'L']),
-    repoName: text(data.repoName, 'repoName', 255), humanMinutes: amount(data.humanMinutes, 'humanMinutes'),
+function metricData(data: Input) {
+  return { cohort: choice(data.cohort, 'cohort', ['baseline', 'treatment']), size: choice(data.size, 'size', ['S', 'M', 'L']),
+    humanMinutes: amount(data.humanMinutes, 'humanMinutes'),
     kitOverheadMinutes: amount(data.kitOverheadMinutes, 'kitOverheadMinutes'),
     unplannedInterrupts: amount(data.unplannedInterrupts, 'unplannedInterrupts', true),
     contextRecoverySec: amount(data.contextRecoverySec, 'contextRecoverySec'),
     reworkCount: amount(data.reworkCount, 'reworkCount', true), escapedDefects: amount(data.escapedDefects, 'escapedDefects', true),
-    defectWindowHours: amount(data.defectWindowHours, 'defectWindowHours'),
+    defectWindowHours: amount(data.defectWindowHours, 'defectWindowHours') };
+}
+export function metricFields(data: Input) {
+  const recordedAt = text(data.recordedAt, 'recordedAt');
+  check(Number.isFinite(Date.parse(recordedAt)), 'Invalid recordedAt');
+  return { schemaVersion: 1 as const, recordedAt, ...metricData(data), taskId: taskId(data.taskId),
+    repoName: text(data.repoName, 'repoName', 255),
+    worktreeKey: data.worktreeKey === undefined ? undefined : worktreeKey(data.worktreeKey),
     note: data.note === undefined ? undefined : text(data.note, 'note', 280) };
 }
 export type Metric = ReturnType<typeof metricFields>;
@@ -174,9 +200,9 @@ function entity<K extends Folder>(home: string, folder: K, key: string): Entitie
     choice(item.mode, 'mode', ['delivery', 'exploration']);
     if (folder === 'handoffs') {
       check(Number.isFinite(Date.parse(item.updatedAt)), 'Invalid handoff date');
-      handoffFields(item);
+      Object.assign(item, handoffFields(item));
     } else {
-      narrative(item.narrative);
+      item.narrative = narrative(item.narrative);
       check(Number.isFinite(Date.parse(location.capturedAt)), 'Invalid capture date');
       amount(location.dirtyFiles, 'dirtyFiles', true);
       check(location.headSha === null || typeof location.headSha === 'string', 'Invalid HEAD');
@@ -217,8 +243,22 @@ function previous<K extends Folder>(home: string, folder: K, key: string) {
   catch (error) { if (code(error) !== 'ENOENT') throw error; }
 }
 
-export function update<K extends 'handoffs' | 'cards'>(home: string, folder: K, scope: Scoped, expected: number | undefined,
-  build: (previous: Entities[K] | undefined, revision: number, handoff?: Handoff) => Entities[K]) {
+export function cardEvent(card: Card, handoff?: Handoff) {
+  const { revision, mode, facts, narrative } = card;
+  const v = facts.verification;
+  return { event: 'card.update', data: { revision, mode, status: narrative.status, headSha: facts.headSha,
+    dirtyFiles: facts.dirtyFiles, openDecisionCount: facts.openDecisionIds.length, verificationKind: v.kind,
+    verificationStatus: v.kind === 'e2e_report' ? 'artifact_hash_only' : v.status,
+    verificationPassed: v.kind === 'e2e_report' ? v.passedAllHardGates : null,
+    claimedChecksCount: narrative.claimedChecks.length, criteriaCheckedCount: narrative.criteriaChecks.length,
+    criteriaUnmatchedCount: reconcileCriteria(handoff, card).unmatchedCount, doneWhenCount: handoff?.doneWhen.length ?? 0,
+    handoffRevision: handoff?.revision ?? null, hasHowToVerify: !!narrative.howToVerify } } as const;
+}
+
+export function update<K extends 'handoffs' | 'cards', P extends ReturnType<typeof eventPayload>>(
+  home: string, folder: K, scope: Scoped, expected: number | undefined,
+  build: (previous: Entities[K] | undefined, revision: number, handoff?: Handoff) => Entities[K],
+  warnings: string[], summarize: (record: Entities[K], handoff?: Handoff) => P) {
   const key = taskKey(scope);
   return withLock(home, key, () => {
     const old = previous(home, folder, key);
@@ -228,12 +268,16 @@ export function update<K extends 'handoffs' | 'cards'>(home: string, folder: K, 
     const owner = old?.orcaSessionId ?? handoff?.orcaSessionId;
     if (folder === 'cards' && owner) check(scope.orcaSessionId === owner, 'CARD_OWNER_CONFLICT use a distinct taskId');
     const record = build(old, revision + 1, handoff);
+    const payload = summarize(record, handoff);
     atomic(join(home, folder, key + '.json'), record);
-    return record;
+    const source: Card | Handoff = record;
+    if ('facts' in source) appendEvent(home, warnings, source, source.facts.repoName, source.facts.capturedAt, payload);
+    else appendEvent(home, warnings, source, source.repoName, source.updatedAt, payload);
+    return { record, handoff, payload };
   });
 }
 
-export function createDecision(home: string, data: Omit<Decision, 'id' | 'status' | 'createdAt'>) {
+export function createDecision(home: string, data: Omit<Decision, 'id' | 'status' | 'createdAt'>, warnings: string[]) {
   const create = () => {
     const createdAt = new Date().toISOString();
     for (let attempt = 0; attempt < 10; attempt++) {
@@ -246,7 +290,14 @@ export function createDecision(home: string, data: Omit<Decision, 'id' | 'status
     }
     throw new Error('Could not allocate a unique decision ID');
   };
-  if (!data.supersedesId) return create();
+  function log(item: Decision, supersededOpen: boolean) {
+    appendEvent(home, warnings, item, item.repoName, item.createdAt, { event: 'inbox.add', data: {
+      decisionId: item.id, severity: item.severity, optionCount: item.options.length,
+      supersedesId: item.supersedesId ?? null, supersededOpen,
+    } });
+    return item;
+  }
+  if (!data.supersedesId) return log(create(), false);
   const prior = decisionId(data.supersedesId);
   return withLock(home, prior, () => {
     const old = entity(home, 'decisions', prior);
@@ -257,11 +308,11 @@ export function createDecision(home: string, data: Omit<Decision, 'id' | 'status
       ...old, status: 'superseded', resolution: { chosenOption: null, note: 'Superseded by ' + next.id,
         promotionProposal: 'none', resolvedAt: next.createdAt },
     });
-    return next;
+    return log(next, old.status === 'open');
   });
 }
 
-export function decide(home: string, id: string, data: Input) {
+export function decide(home: string, id: string, data: Input, warnings: string[]) {
   return withLock(home, decisionId(id), () => {
     const old = entity(home, 'decisions', id);
     check(old.status === 'open', 'Decision is terminal and immutable');
@@ -277,6 +328,12 @@ export function decide(home: string, id: string, data: Input) {
       promotionProposal, resolvedAt: new Date().toISOString(),
     } };
     atomic(join(home, 'decisions', id + '.json'), item);
+    const resolvedAt = item.resolution!.resolvedAt;
+    appendEvent(home, warnings, item, item.repoName, resolvedAt, { event: 'inbox.decide', data: {
+      decisionId: id, severity: item.severity, status: dismiss ? 'dismissed' : 'resolved',
+      chosenIndex: chosenOption === null ? null : old.options.indexOf(chosenOption) + 1, promotionProposal,
+      waitSec: Math.max(0, Date.parse(resolvedAt) - Date.parse(old.createdAt)) / 1000,
+    } });
     const { orcaSessionId, worktreePath, branch, repoName, taskId } = old;
     return { ...item, resumeTarget: { orcaSessionId, worktreePath, branch, repoName, taskId, decisionId: id,
       suggestedMessage: 'Decision ' + id + ' ' + item.status + (chosenOption ? ' — ' + chosenOption : '') } };
@@ -298,17 +355,19 @@ export function budget(cards: Card[], decisions: Decision[], handoffs: Handoff[]
   return { load: [...weights.values()].reduce((n, weight) => n + weight, 0), limit };
 }
 
-export function appendMetric(home: string, event: Metric) {
+export function appendMetric(home: string, event: Metric, space: Workspace, warnings: string[]) {
   withLock(home, 'metrics.jsonl', () => {
     const path = join(home, 'metrics.jsonl');
     const existing = fs.lstatSync(path, { throwIfNoEntry: false });
     check(!existing || existing.isFile(), 'Invalid metrics file');
     check(!existing?.size || read(path).endsWith('\n'), 'Truncated metrics tail. Repair before appending.');
     fs.appendFileSync(path, JSON.stringify(event) + '\n', { mode: 0o600 });
+    appendEvent(home, warnings, { ...space, schemaVersion: 1, taskId: event.taskId }, event.repoName, event.recordedAt,
+      { event: 'metric.log', data: metricData(event) });
   });
 }
-export function metrics(home: string, warnings: string[]) {
-  const latest = new Map<string, Metric>();
+export function metricRows(home: string, warnings: string[]) {
+  const rows: Metric[] = [];
   let raw: string;
   try { raw = read(join(home, 'metrics.jsonl')); } catch (error) {
     if (code(error) !== 'ENOENT') warnings.push('Cannot read metrics.jsonl');
@@ -320,10 +379,141 @@ export function metrics(home: string, warnings: string[]) {
     try {
       const data = JSON.parse(line);
       check(data.schemaVersion === 1, 'Invalid schema');
-      const event = metricFields(data);
-      const prior = latest.get(event.taskId);
-      if (!prior || Date.parse(event.recordedAt) >= Date.parse(prior.recordedAt)) latest.set(event.taskId, event);
+      rows.push(metricFields(data));
     } catch { warnings.push('Invalid metrics.jsonl line ' + (i + 1)); }
   });
+  return rows;
+}
+export function metrics(home: string, warnings: string[]) {
+  const latest = new Map<string, Metric>();
+  const keys = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const row of metricRows(home, warnings)) {
+    const prior = latest.get(row.taskId);
+    const key = keys.get(row.taskId);
+    if ((prior && prior.repoName !== row.repoName) || (key && row.worktreeKey && key !== row.worktreeKey)) {
+      ambiguous.add(row.taskId);
+    }
+    if (row.worktreeKey) keys.set(row.taskId, row.worktreeKey);
+    if (!prior || Date.parse(row.recordedAt) >= Date.parse(prior.recordedAt)) latest.set(row.taskId, row);
+  }
+  for (const task of ambiguous) warnings.push('Ambiguous metric taskId across repos/worktrees: ' + task);
   return [...latest.values()];
+}
+
+// Parse into a closed union. Both writers and readers reject unknown fields, including free text.
+function object(value: unknown): Input {
+  check(value && typeof value === 'object' && !Array.isArray(value), 'Expected object');
+  return value as Input;
+}
+function count(v: unknown, max = Number.MAX_SAFE_INTEGER, min = 0) {
+  const n = amount(v, 'count', true);
+  check(n >= min && n <= max, 'Count out of range');
+  return n;
+}
+function flag(v: unknown) {
+  check(typeof v === 'boolean', 'Expected boolean');
+  return v;
+}
+function eventPayload(name: unknown, d: Input) {
+  const mode = () => choice(d.mode, 'mode', ['delivery', 'exploration']);
+  const severity = () => choice(d.severity, 'severity', ['P0_blocking', 'P1_batch', 'P2_fyi']);
+  const revision = () => count(d.revision, Number.MAX_SAFE_INTEGER, 1);
+  switch (name) {
+    case 'handoff.set':
+      check(amount(d.budgetLimit, 'limit') > 0, 'Invalid limit');
+      return { event: name, data: { revision: revision(), mode: mode(), boundaryCount: count(d.boundaryCount, 5),
+        escalateWhenCount: count(d.escalateWhenCount, 5), doneWhenCount: count(d.doneWhenCount, 5),
+        budgetLoad: amount(d.budgetLoad, 'load'), budgetLimit: amount(d.budgetLimit, 'limit'), overBudget: flag(d.overBudget) } } as const;
+    case 'card.update': {
+      const verificationKind = choice(d.verificationKind, 'kind', ['none', 'course_reviewer', 'e2e_report']);
+      const verificationStatus = choice(d.verificationStatus, 'verificationStatus',
+        ['unknown', 'artifact_hash_only', 'verified_receipt', 'integrity_mismatch']);
+      const verificationPassed = d.verificationPassed === null ? null : flag(d.verificationPassed);
+      check(verificationKind === 'e2e_report' ? verificationStatus === 'artifact_hash_only' && verificationPassed !== null :
+        verificationPassed === null && (verificationKind === 'none' ? verificationStatus === 'unknown' :
+          verificationStatus === 'verified_receipt' || verificationStatus === 'integrity_mismatch'), 'Invalid verification');
+      const doneWhenCount = count(d.doneWhenCount, 5);
+      return { event: name, data: { revision: revision(), mode: mode(), status: choice(d.status, 'status',
+        ['in_progress', 'blocked_on_decision', 'ready_for_review', 'paused', 'done']),
+        headSha: d.headSha === null ? null : id(d.headSha, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/, 'headSha'),
+        dirtyFiles: count(d.dirtyFiles), openDecisionCount: count(d.openDecisionCount),
+        verificationKind, verificationStatus, verificationPassed, claimedChecksCount: count(d.claimedChecksCount, 3),
+        criteriaCheckedCount: count(d.criteriaCheckedCount, 5), criteriaUnmatchedCount: count(d.criteriaUnmatchedCount, doneWhenCount),
+        doneWhenCount, handoffRevision: d.handoffRevision === null ? null : count(d.handoffRevision, Number.MAX_SAFE_INTEGER, 1),
+        hasHowToVerify: flag(d.hasHowToVerify) } } as const;
+    }
+    case 'inbox.add':
+      check(!d.supersededOpen || d.supersedesId !== null, 'Invalid supersession');
+      return { event: name, data: { decisionId: decisionId(d.decisionId), severity: severity(),
+        optionCount: count(d.optionCount, 4, d.severity === 'P2_fyi' ? 0 : 2),
+        supersedesId: d.supersedesId === null ? null : decisionId(d.supersedesId), supersededOpen: flag(d.supersededOpen) } } as const;
+    case 'inbox.decide': {
+      const status = choice(d.status, 'status', ['resolved', 'dismissed']);
+      check(status === 'resolved' ? d.chosenIndex !== null : d.chosenIndex === null && d.promotionProposal === 'none',
+        'Invalid resolution');
+      return { event: name, data: { decisionId: decisionId(d.decisionId), severity: severity(), status,
+        chosenIndex: d.chosenIndex === null ? null : count(d.chosenIndex, 4, 1),
+        promotionProposal: choice(d.promotionProposal, 'promotion', ['none', 'skill', 'rule', 'policy', 'eval']),
+        waitSec: amount(d.waitSec, 'waitSec') } } as const;
+    }
+    case 'metric.log': return { event: name, data: metricData(d) } as const;
+    default: throw new Error('Invalid event');
+  }
+}
+function parseEvent(value: unknown) {
+  const raw = object(value);
+  const data = object(raw.data);
+  const payload = eventPayload(raw.event, data);
+  const ts = text(raw.ts, 'ts');
+  check(raw.schemaVersion === 1 && new Date(ts).toISOString() === ts &&
+    Object.keys(raw).length === 8 && Object.keys(data).length === Object.keys(payload.data).length, 'Invalid event shape');
+  return { schemaVersion: 1 as const, ts, repoName: text(raw.repoName, 'repoName', 255),
+    worktreeKey: worktreeKey(raw.worktreeKey), taskId: taskId(raw.taskId),
+    orcaSessionId: raw.orcaSessionId === null ? null : text(raw.orcaSessionId, 'orcaSessionId', 255), ...payload };
+}
+export type AttentionEvent = ReturnType<typeof parseEvent>;
+
+function appendEvent(home: string, warnings: string[], scope: Scoped, repoName: string, ts: string,
+  payload: ReturnType<typeof eventPayload>) {
+  try {
+    withLock(home, 'events.jsonl', () => {
+      const { worktreeKey, taskId, orcaSessionId } = scope;
+      const record = parseEvent({ schemaVersion: 1, ts, worktreeKey, taskId, orcaSessionId, repoName, ...payload });
+      const path = join(home, 'events.jsonl');
+      const existing = fs.lstatSync(path, { throwIfNoEntry: false });
+      check(!existing || existing.isFile(), 'Invalid events file');
+      const fd = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
+      try {
+        const stat = fs.fstatSync(fd);
+        check(stat.isFile() && stat.nlink === 1 && !(stat.mode & 0o077), 'Unsafe events file');
+        if (stat.size) {
+          const tail = Buffer.alloc(1);
+          fs.readSync(fd, tail, 0, 1, stat.size - 1);
+          if (tail[0] !== 10) {
+            warnings.push('Truncated events.jsonl line ' + read(path).split('\n').length + '. Event not appended.');
+            return;
+          }
+        }
+        fs.writeFileSync(fd, JSON.stringify(record) + '\n');
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+    });
+  } catch { warnings.push('Primary record saved but could not confirm events.jsonl append for ' + payload.event); }
+}
+
+export function events(home: string, warnings: string[]) {
+  const records: AttentionEvent[] = [];
+  let raw: string;
+  try { raw = read(join(home, 'events.jsonl')); } catch (error) {
+    if (code(error) !== 'ENOENT') warnings.push('Cannot read events.jsonl');
+    return records;
+  }
+  const lines = raw.split('\n');
+  if (lines.pop()) warnings.push('Truncated events.jsonl line ' + (lines.length + 1));
+  lines.forEach((line, i) => {
+    try { records.push(parseEvent(JSON.parse(line))); }
+    catch { warnings.push('Invalid events.jsonl line ' + (i + 1)); }
+  });
+  return records;
 }

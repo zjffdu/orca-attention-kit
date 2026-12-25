@@ -1,6 +1,6 @@
 ---
 name: attention-kit
-description: Use for Chat-First attention management across Orca worktrees and repositories. Run Handoff, Decision Inbox, Recovery Card and batch review in Orca Chat during the reversible 1-week pilot.
+description: Use for Chat-First attention management across Orca worktrees and repositories. Run Handoff, Decision Inbox, Recovery Card, batch review, task replay and EDD audit in Orca Chat during the reversible 1-week pilot.
 ---
 
 # Attention Kit [EXPERIMENTAL · 1-WEEK PILOT]
@@ -64,17 +64,18 @@ Choose `paused`, `blocked_on_decision`, `ready_for_review` or `done` as appropri
 
 ```sh
 node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts card update --cwd "$(pwd)" --stdin --json <<'JSON'
-{"taskId":"orbit-hints-07","status":"blocked_on_decision","goal":"Review orbit hints","doneSummary":["Located the reveal step"],"nextActionForHuman":"Choose hint timing","risks":["Early hints may reveal the answer"],"claimedChecks":["Inspected the local preview"],"expectedRevision":0}
+{"taskId":"orbit-hints-07","status":"blocked_on_decision","goal":"Review orbit hints","doneSummary":["Located the reveal step"],"nextActionForHuman":"Choose hint timing","risks":["Early hints may reveal the answer"],"criteriaChecks":[{"criterion":"Check hint timing","status":"partial","evidence":"Located the reveal step"}],"howToVerify":"Open Lesson 7 and predict before revealing the hint.","expectedRevision":0}
 JSON
 ```
 
-Keep self-reported checks **only** in `claimedChecks` (up to three, 120 characters each). Label them unverified.
-Bind at most one actual disk receipt on each update. Unbound verification is `unknown`.
+Match each `handoff.doneWhen` string exactly in `criteriaChecks` (stdin only, up to five unique criteria). Use `met`, `partial` or `unverified` with optional `evidence` up to 140 characters. Surface missing entries as `unchecked` and label extras. These are self-reports and never replace a disk receipt.
+Give one reproducible `howToVerify` step (≤140 characters, also `--how-to-verify`). Both fields persist when omitted. Refresh stale claims or clear with `criteriaChecks: []` and `howToVerify: ""`.
+Use `claimedChecks` for other unverified claims (up to three, 120 characters each). Claims and receipts reset on each update. Bind at most one disk receipt. Unbound verification is `unknown`.
 
 - `--e2e-report <path>` records the artifact hash and hard-gate result. The report has no Git SHA.
 - `--review-run <dir>` compares raw `verdict.json` bytes with the hash in `manifest.json`. A verified receipt may contain a negative verdict. Surface `integrity_mismatch` immediately.
 
-End the turn with a compact card showing live Git, open decisions, captured receipt, `[Agent Summary]`, risks and next action. Fold a P0 into that one question.
+Hand back four parts in order: conclusion with `[Agent Summary]`, self-reported criteria against `doneWhen`, live Git/receipt/risks with `howToVerify`, then next action with open decisions. Fold a P0 into that one question.
 On return, refresh with `card show --task <taskId> --json`. Use `liveOpenDecisionIds` and `liveGit.drift` on both card and batch reads.
 Show `[STALE_HEAD]` for a changed HEAD, `[PATH_MISSING]` for a missing path and `[NON_GIT]` outside Git. A clean match alone never proves tests passed.
 For `stale_dirty`, compare `facts.dirtyFiles` at capture with `liveGit.dirtyFiles` now.
@@ -83,9 +84,25 @@ For `stale_dirty`, compare `facts.dirtyFiles` at capture with `liveGit.dirtyFile
 - Same positive count → `[DIRTY_AT_CAPTURE]`. An unchanged count cannot prove files were untouched.
 - Other changes → `[DIRTY_COUNT_CHANGED]`.
 
-## Batch review and explicit relay
+## Batch review, trace and audit
 
-On “看下待办” or “汇总一下”, run `status --json`. Show warnings first, budget and a numbered one-screen view.
+Use `status --json` for batch review, `trace --task <taskId> --json` for “回放任务” and `audit --json` for “EDD 体检”. Use `trace --json` to list keys. Disambiguate with `--repo <name>` and `--worktree-key <hex16>`. Treat `partial` and `snapshot_only` histories as limited evidence. Separate current hits from historical ones and open P0 ages from resolved waits.
+
+When `ORCA_CHAT_SCRATCH_DIR` is set, also render the same scope. Replace `<slug>` with a fresh safe suffix for every reply and include the same filters.
+
+```sh
+node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts render --cwd "$(pwd)" --out "$ORCA_CHAT_SCRATCH_DIR/attention-<slug>.html" --json
+```
+
+Check warnings and `truncated` first. On success emit this on its own line, using the exact basename.
+
+::orca-visual{file="attention-<slug>.html" title="Trace Studio"}
+
+If scratch is unset, unwritable or rendering fails, use the matching `status`, `trace` or `audit` text. A visual is a snapshot. A draft in it grants no approval.
+
+## Explicit relay
+
+On “看下待办” or “汇总一下”, show warnings first, budget and a numbered one-screen view.
 List open P0, open P1 and `ready_for_review` cards with repo, task and drift. Hide idle, paused and done cards.
 Label options A–D in stored order. Include the recommendation and impact. Keep the mapping from displayed numbers to exact decision IDs.
 

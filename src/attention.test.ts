@@ -1,3 +1,4 @@
+import { Script } from 'node:vm';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -290,4 +291,426 @@ it('uses latest task events, per-task overhead, sample limits and quality gates'
   const older = { ...JSON.parse(fs.readFileSync(file, 'utf8').split('\n')[0]), recordedAt: '2020-01-01T00:00:00Z' };
   fs.appendFileSync(file, JSON.stringify(older) + '\n');
   expect(read('metric summary')).toMatchObject({ qualityNonRegression: false, verdict: 'quality_regression' });
+});
+
+describe('pilot observability', () => {
+  const stream = () => join(home, 'events.jsonl');
+  const rows = () => fs.readFileSync(stream(), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  const replace = (items: object[]) => fs.writeFileSync(stream(), items.map(item => JSON.stringify(item) + '\n').join(''));
+  const trace = () => read('trace --task main');
+  const blocker = { ...request, severity: 'P0_blocking' };
+  const finding = (code: string) => read('audit').findings.find((f: { code: string }) => f.code === code);
+  const report = () => fs.writeFileSync(join(cwd, 'pass.json'), JSON.stringify({
+    appId: 'demo', artifactHash: 'b'.repeat(64), generatedAt: new Date().toISOString(), passedAllHardGates: true,
+  }));
+
+  it('normalizes legacy cards, reconciles extras and enforces CLI > flat > nested with explicit resets', () => {
+    read('handoff set --goal goal --done first --done second');
+    const card = read('card update');
+    const path = join(home, 'cards', taskKey(card) + '.json');
+    const legacy = JSON.parse(fs.readFileSync(path, 'utf8'));
+    delete legacy.narrative.howToVerify;
+    delete legacy.narrative.criteriaChecks;
+    fs.writeFileSync(path, JSON.stringify(legacy));
+    expect(read('card show')).toMatchObject({ narrative: { howToVerify: '', criteriaChecks: [] }, unmatchedCount: 2 });
+    const checks = [{ criterion: 'first', status: 'met', evidence: 'manual' }, { criterion: 'extra', status: 'partial' }];
+    report();
+    const next = read('card update --how-to-verify cli --e2e-report pass.json', {
+      narrative: { howToVerify: 'nested', criteriaChecks: [] }, howToVerify: 'flat', criteriaChecks: checks,
+      claimedChecks: ['test'], status: 'ready_for_review',
+    });
+    expect(next.narrative).toMatchObject({ howToVerify: 'cli', criteriaChecks: checks });
+    expect(next.criteriaStatus).toEqual([{ ...checks[0], extra: false },
+      { criterion: 'second', status: 'unchecked', extra: false }, { ...checks[1], extra: true }]);
+    expect(rows().at(-1).data).toMatchObject({ handoffRevision: 1, criteriaUnmatchedCount: 1, hasHowToVerify: true });
+    expect(read('status').cards[0].unmatchedCount).toBe(1);
+    expect(run('card show')).toContain('[Criteria (self-reported)]');
+    expect(run('card show')).toContain('[How to verify] cli');
+    expect(read('card update')).toMatchObject({ narrative: { howToVerify: 'cli', criteriaChecks: checks, claimedChecks: [] },
+      facts: { verification: { kind: 'none' } } });
+    expect(read('card update', { narrative: { howToVerify: 'nested' }, howToVerify: 'flat' }).narrative.howToVerify).toBe('flat');
+    expect(read('card update', { narrative: { criteriaChecks: [], howToVerify: '' } }).narrative)
+      .toMatchObject({ criteriaChecks: [], howToVerify: '' });
+    for (const bad of [null, {}, [checks[0], { ...checks[0], criterion: ' first ' }],
+      [{ criterion: 'a', status: 'unchecked' }], [{ ...checks[0], evidence: 'x'.repeat(141) }],
+      Array.from({ length: 6 }, (_, i) => ({ criterion: String(i), status: 'met' }))]) {
+      expect(() => read('card update', { criteriaChecks: bad })).toThrow();
+    }
+    expect(() => read('card update', { howToVerify: 'x'.repeat(141) })).toThrow();
+    expect(() => read('card update --criteria-checks test')).toThrow();
+  });
+
+  it('fsyncs redacted lines, scopes decisions to their owner and rejects extraneous event fields', () => {
+    const flush = vi.spyOn(fs, 'fsyncSync');
+    read('handoff set --goal private-goal');
+    const d = read('inbox add', { ...request, title: 'private-title', options: ['private-option', 'b'], recommendedOption: 'b' });
+    vi.stubEnv('ORCA_AGENT_SESSION_ID', 'other');
+    const result = JSON.parse(attention(['inbox', 'decide', d.id, '--cwd', root, '--choice', '1', '--json']));
+    expect(result.status).toBe('resolved');
+    expect(flush.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(fs.statSync(stream()).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(stream(), 'utf8')).not.toMatch(/private-|chosenOption|verdict/);
+    const items = rows();
+    expect(items[2]).toMatchObject({ event: 'inbox.decide', worktreeKey: d.worktreeKey, repoName: d.repoName,
+      taskId: d.taskId, orcaSessionId: 'session-one', data: { chosenIndex: 1 } });
+    items[0].data.goal = 'private-goal';
+    items[1].data.severity = 'bad';
+    items[2].raw = true;
+    replace(items);
+    expect(read('status').warnings).toEqual([1, 2, 3].map(i => 'Invalid events.jsonl line ' + i));
+  });
+
+  it('commits despite a broken stream or flush failure and exposes partial or snapshot-only history', () => {
+    read('handoff set --goal start');
+    fs.appendFileSync(stream(), '{"private":');
+    const card = read('card update --status paused');
+    expect(card.integrity).toBe('incomplete');
+    expect(read('card show').revision).toBe(1);
+    expect(read('status').warnings).toEqual(['Truncated events.jsonl line 2']);
+    expect(trace()).toMatchObject({ coverage: 'partial', spans: [] });
+    replace([]);
+    expect(trace()).toMatchObject({ coverage: 'snapshot_only', events: [], spans: [], totalDurationSec: 0 });
+    vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => { throw new Error('private'); });
+    expect(read('card update').integrity).toBe('incomplete');
+    expect(read('card show').revision).toBe(2);
+    expect(trace().coverage).toBe('partial');
+  });
+
+  it('keeps committed revisions ordered across concurrent processes', async () => {
+    const write = () => new Promise<void>((resolve, reject) => {
+      const p = spawn(process.execPath, [cli, 'handoff', 'set', '--goal', 'work'], { cwd });
+      p.on('error', reject);
+      p.on('close', code => code ? reject(new Error('exit ' + code)) : resolve());
+    });
+    await Promise.all(Array.from({ length: 5 }, write));
+    expect(rows().map(e => e.data.revision)).toEqual([1, 2, 3, 4, 5]);
+    const items = rows();
+    items[1].ts = '2000-01-01T00:00:00.000Z';
+    replace(items);
+    expect(trace()).toMatchObject({ coverage: 'complete', clockSkew: true });
+    expect(trace().spans[0]).toMatchObject({ durationSec: 0, clockSkew: true });
+    replace(items.filter(e => e.data.revision !== 3));
+    expect(trace().coverage).toBe('partial');
+  });
+
+  it('tracks overlapping blockers, implicit closure and missing decision outcomes', () => {
+    const a = read('inbox add', blocker);
+    const b = read('inbox add', blocker);
+    read('inbox add', { ...request, supersedesId: a.id });
+    read('inbox decide ' + b.id + ' --dismiss');
+    expect(rows()[2].data.supersededOpen).toBe(true);
+    expect(trace().coverage).toBe('complete');
+    expect(trace().spans.map((s: { kind: string }) => s.kind)).toEqual(['human_wait', 'human_wait', 'human_wait']);
+    replace(rows().slice(0, -1));
+    expect(trace().coverage).toBe('partial');
+    expect(trace().coverageNotes.join(' ')).toContain(b.id);
+  });
+
+  it('avoids false closure and idle spans, guards equal times and retains verified closures', () => {
+    read('card update --goal work');
+    read('card update --status done');
+    read('card update --status paused');
+    read('card update --status in_progress');
+    report();
+    read('card update --status done --e2e-report pass.json');
+    read('metric log --cohort treatment --human-min 2');
+    replace(rows().map(e => ({ ...e, ts: '2026-01-01T00:00:00.000Z' })));
+    const result = trace();
+    expect(result.totalDurationSec).toBe(0);
+    expect(result.spans.map((s: { kind: string }) => s.kind)).toEqual(['agent_work', 'verified_close']);
+    expect(result.spans.every((s: { widthPct: number }) => s.widthPct === 0)).toBe(true);
+    expect(result.metric.humanMinutes).toBe(2);
+  });
+
+  it('filters repo before cwd, separates same-name worktrees and refuses ambiguous legacy metric joins', () => {
+    const first = read('handoff set --goal first');
+    read('metric log --cohort baseline --human-min 1');
+    const other = join(root, 'second');
+    fs.mkdirSync(other);
+    cwd = other;
+    read('handoff set --goal second');
+    read('metric log --cohort treatment --human-min 2');
+    expect(read('metric summary').warnings).toContain('Ambiguous metric taskId across repos/worktrees: main');
+    expect(read('trace --task main --repo external')).toMatchObject({ taskKey: taskKey(first), metric: { humanMinutes: 1 } });
+    expect(trace().metric.humanMinutes).toBe(2);
+    cwd = join(other, 'external');
+    fs.mkdirSync(cwd);
+    read('handoff set --goal third');
+    const legacy = read('metric log --cohort treatment --human-min 3');
+    const file = join(home, 'metrics.jsonl');
+    const record = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1)!);
+    delete record.worktreeKey;
+    fs.writeFileSync(file, JSON.stringify(record) + '\n');
+    cwd = root;
+    expect(() => read('trace --task main --repo external')).toThrow(/ambiguous/i);
+    const exact = read('trace --task main --worktree-key ' + legacy.worktreeKey);
+    expect(exact.metric).toBeNull();
+    expect(exact.warnings.join(' ')).toMatch(/ambiguous/i);
+    expect(read('trace').tasks).toHaveLength(3);
+    expect(() => read('trace --worktree-key bad')).toThrow();
+  });
+
+  it('distinguishes current from prior hits and resets rework tracking on each new review', () => {
+    const h = read('handoff set --goal work --done test');
+    read('card update --status ready_for_review', { criteriaChecks: [{ criterion: 'other', status: 'met' }] });
+    for (const code of ['EMPTY_BOUNDARY', 'UNVERIFIED_DONE', 'UNCHECKED_DONE_WHEN', 'MISSING_VERIFY_HINT']) {
+      expect(finding(code)).toMatchObject({ currentCount: 1, currentTasks: [taskKey(h)], historicalCount: 0 });
+    }
+    read('handoff set --boundary scope');
+    report();
+    read('card update --status ready_for_review --e2e-report pass.json --how-to-verify manual',
+      { criteriaChecks: [{ criterion: 'test', status: 'unverified' }] });
+    read('card update --status in_progress');
+    expect(finding('REWORK_AFTER_UNVERIFIED')?.historicalCount ?? 0).toBe(0);
+    read('card update --status ready_for_review');
+    read('card update --status in_progress');
+    expect(finding('REWORK_AFTER_UNVERIFIED').currentCount).toBe(1);
+    read('card update --status ready_for_review --e2e-report pass.json');
+    read('card update --status in_progress');
+    for (const code of ['EMPTY_BOUNDARY', 'UNCHECKED_DONE_WHEN', 'MISSING_VERIFY_HINT', 'REWORK_AFTER_UNVERIFIED']) {
+      expect(finding(code)).toMatchObject({ currentCount: 0, historicalCount: 1, historicalTasks: [taskKey(h)] });
+    }
+  });
+
+  it('separates resolved waits from open ages and reports promotion and integrity issues', () => {
+    const d = read('inbox add', blocker);
+    read('inbox decide ' + d.id + ' --choice 1 --promote skill');
+    const open = read('inbox add', blocker);
+    for (const item of [d, open]) {
+      const path = join(home, 'decisions', item.id + '.json');
+      const record = JSON.parse(fs.readFileSync(path, 'utf8'));
+      record.createdAt = new Date((record.resolution ? Date.parse(record.resolution.resolvedAt) : Date.now()) -
+        (record.resolution ? 2 : 21) * 60000).toISOString();
+      fs.writeFileSync(path, JSON.stringify(record));
+    }
+    fs.writeFileSync(join(cwd, 'manifest.json'), JSON.stringify({ runId: 'one', mode: 'spec', artifactHashes: {} }));
+    fs.writeFileSync(join(cwd, 'verdict.json'), '{}');
+    read('card update --goal work --review-run .');
+    expect(finding('INTEGRITY_MISMATCH').severity).toBe('critical');
+    expect(finding('PROMOTION_BACKLOG').currentCount).toBe(1);
+    expect(finding('P0_WAIT_STATS')).toMatchObject({ severity: 'warn', resolvedCount: 1, resolvedMedianMinutes: 2, openCount: 1 });
+    expect(finding('P0_WAIT_STATS').openMaxAgeMinutes).toBeGreaterThanOrEqual(21);
+  });
+});
+
+describe('observability CLI edge cases', () => {
+  it('replays a native CLI task with an edited handoff and detects a lost handoff event', () => {
+    const invoke = (...args: string[]) => {
+      const p = spawnSync(process.execPath, [cli, ...args, '--cwd', cwd, '--json'], { encoding: 'utf8' });
+      expect(p.stderr).toBe('');
+      expect(p.status).toBe(0);
+      return JSON.parse(p.stdout);
+    };
+    const h = invoke('handoff', 'set', '--goal', 'demo', '--task', 'smoke', '--done', 'first');
+    invoke('card', 'update', '--task', 'smoke', '--status', 'ready_for_review', '--how-to-verify', 'run locally');
+    invoke('handoff', 'set', '--task', 'smoke', '--done', 'second');
+    const result = invoke('trace', '--task', 'smoke', '--worktree-key', h.worktreeKey);
+    expect(result).toMatchObject({ taskKey: taskKey(h), coverage: 'complete', eventCount: 3,
+      card: { criteriaStatus: [{ criterion: 'second', status: 'unchecked' }] } });
+    expect(result.spans.at(-1)).toMatchObject({ kind: 'review_gap', live: true });
+    const path = join(home, 'events.jsonl');
+    const lines = fs.readFileSync(path, 'utf8').split('\n');
+    fs.writeFileSync(path, lines.slice(1).join('\n'));
+    expect(invoke('trace', '--task', 'smoke').coverageNotes).toContain('Missing handoff context for card 1');
+    expect(invoke('audit', '--repo', h.repoName, '--task', 'smoke')).toMatchObject({ integrity: 'incomplete', taskCount: 1 });
+  });
+
+  it('detects an outcome published before its add and never treats it as a live blocker', () => {
+    const d = read('inbox add', { ...request, severity: 'P0_blocking' });
+    read('inbox decide ' + d.id + ' --choice 1');
+    const path = join(home, 'events.jsonl');
+    fs.writeFileSync(path, fs.readFileSync(path, 'utf8').trim().split('\n').reverse().join('\n') + '\n');
+    const result = read('trace --task main');
+    expect(result.coverage).toBe('partial');
+    expect(result.spans.some((span: { live: boolean }) => span.live)).toBe(false);
+  });
+
+  it('joins a unique legacy row, checks same-repo collisions, and keeps metric-only traces idle', () => {
+    const one = read('metric log --task score --cohort baseline --human-min 4');
+    read('metric log --task score --cohort baseline --human-min 5');
+    expect(read('trace --task score')).toMatchObject({ spans: [], totalDurationSec: 0, metric: { humanMinutes: 5 } });
+    const file = join(home, 'metrics.jsonl');
+    const legacy = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n')[1]);
+    delete legacy.worktreeKey;
+    fs.appendFileSync(file, JSON.stringify({ ...legacy, humanMinutes: 6 }) + '\n');
+    expect(read('trace --task score').metric.humanMinutes).toBe(6);
+    cwd = join(root, 'sibling', 'external');
+    fs.mkdirSync(cwd, { recursive: true });
+    read('metric log --task score --cohort baseline --human-min 7');
+    expect(read('metric summary').warnings).toEqual(['Ambiguous metric taskId across repos/worktrees: score']);
+    expect(read('trace --task score --worktree-key ' + one.worktreeKey).metric.humanMinutes).toBe(5);
+  });
+
+  it('does not log failed CAS writes, follow event symlinks, or leak raw reviewer verdicts', () => {
+    const raw = '{"verdict":"private-review"}';
+    fs.writeFileSync(join(cwd, 'manifest.json'), JSON.stringify({ runId: 'demo', mode: 'spec',
+      artifactHashes: { 'verdict.json': createHash('sha256').update(raw).digest('hex') } }));
+    fs.writeFileSync(join(cwd, 'verdict.json'), raw);
+    read('card update --goal demo');
+    read('card update --status done --review-run .');
+    expect(() => read('card update --expected-revision 0')).toThrow('REVISION_CONFLICT');
+    const path = join(home, 'events.jsonl');
+    const rawEvents = fs.readFileSync(path, 'utf8');
+    expect(rawEvents).not.toContain('private-review');
+    expect(read('trace --task main')).toMatchObject({ eventCount: 2, spans: [{ kind: 'verified_close' }] });
+    fs.renameSync(path, join(home, 'backup'));
+    fs.symlinkSync(join(home, 'backup'), path);
+    expect(read('card update')).toMatchObject({ revision: 3, integrity: 'incomplete' });
+    expect(fs.readFileSync(join(home, 'backup'), 'utf8')).toBe(rawEvents);
+  });
+});
+
+class TestNode {
+  children: TestNode[] = [];
+  className = '';
+  textContent = '';
+  style = {};
+  checked = false;
+  onclick?: () => void;
+  onchange?: () => void;
+  append(...children: TestNode[]) { this.children.push(...children); }
+  replaceChildren(...children: TestNode[]) { this.children = children; }
+  setAttribute() {}
+  scrollIntoView() {}
+  get nodes(): TestNode[] { return [this, ...this.children.flatMap(c => c.nodes)]; }
+  get text() { return this.nodes.map(c => c.textContent).join(' '); }
+  click(label: string) {
+    const node = this.nodes.find(c => c.onclick && c.text.includes(label));
+    expect(node, label).toBeDefined();
+    node!.onclick!();
+  }
+}
+function mount(html: string) {
+  const root = new TestNode(), data = new TestNode(), title = new TestNode();
+  data.textContent = html.match(/<script id="ak-data" type="application\/json">([^<]*)<\/script>/)![1];
+  const script = new Script(html.match(/<script>([\s\S]*?)<\/script>/)![1]);
+  script.runInNewContext({ document: {
+    createElement: () => new TestNode(),
+    getElementById: (id: string) => id === 'ak-data' ? data : id === 'ak-title' ? title : root,
+  } });
+  return { root, title, data: JSON.parse(data.textContent) };
+}
+
+describe('Trace Studio', () => {
+  it('returns standalone HTML, JSON metadata and a usable empty state', () => {
+    const raw = run('render');
+    expect(raw.startsWith('<!DOCTYPE html>')).toBe(true);
+    expect(raw).not.toMatch(/100vh|:root|https?:\/\/|innerHTML|fetch\(|NaN|Infinity/);
+    expect(mount(raw).root.text).toContain('No matching tasks');
+    const result = read('render');
+    expect(result).toMatchObject({ taskCount: 0, openDecisionCount: 0, findingCount: 0,
+      truncated: false, integrity: 'complete', defaultTaskKey: null });
+    expect(result.bytes).toBe(Buffer.byteLength(result.html));
+    expect(result.bytes).toBeLessThan(512 * 1024);
+  });
+
+  it('embeds hostile titles, data and warnings only as text and never prefixes the document', () => {
+    const payload = '</script><img src=x onerror=alert(1)>&\u2028\u2029end';
+    read('card update', { goal: payload, howToVerify: 'file:///private/demo.png', claimedChecks: [payload] });
+    fs.writeFileSync(join(home, 'cards', '<bad&file>.json'), 'bad');
+    const html = attention(['render', '--title', payload, '--cwd', cwd]);
+    expect(html.startsWith('<!DOCTYPE html>')).toBe(true);
+    expect(html).not.toMatch(/<img|<bad&file>|[\u2028\u2029]|file:\/\/|session-one/);
+    const { title, root } = mount(html);
+    expect(title.text).toBe(payload);
+    expect(root.text).toContain('INCOMPLETE');
+    expect(root.text).toContain('<bad&file>.json');
+    expect(root.text).toContain(payload);
+    expect(read('render').integrity).toBe('incomplete');
+  });
+
+  it('switches scoped tasks, expands choices, drafts replies and navigates from audit to Gate 3', () => {
+    const h = read('handoff set --task beta --goal inspect --done criteria');
+    read('card update --task beta --status ready_for_review --how-to-verify preview', {
+      criteriaChecks: [{ criterion: 'criteria', status: 'met' }], claimedChecks: ['reviewed'],
+    });
+    read('inbox add --task alpha', { ...request, severity: 'P0_blocking', title: 'Blocker' });
+    read('inbox add --task beta', { ...request, title: 'Tradeoff' });
+    read('inbox add --task beta', { severity: 'P2_fyi', title: 'FYI item' });
+    const output = read('render --wip-limit 4');
+    expect(output).toMatchObject({ taskCount: 2, openDecisionCount: 2 });
+    const { root, data } = mount(output.html);
+    expect(data.budget).toEqual({ load: 2, limit: 4 });
+    expect(root.text).toContain('LIVE');
+    expect(root.text).not.toContain('FYI item');
+    root.click('Blocker');
+    expect(root.text).toContain('Less risk');
+    root.click('A · small');
+    root.click('Tradeoff');
+    root.click('B · large');
+    expect(root.text).toContain('1 选 A，2 选 B');
+    root.click('UNVERIFIED_DONE');
+    for (const label of ['[Criteria (self-reported)]', 'criteria', '[How to verify]', 'preview', '[Unverified claim]', 'reviewed']) {
+      expect(root.text).toContain(label);
+    }
+    root.click('handoff.set');
+    expect(root.text).toContain('boundaryCount');
+    expect(mount(read('render --all').html).root.text).toContain('FYI item');
+    expect(read('render --task beta --worktree-key ' + h.worktreeKey)).toMatchObject({
+      defaultTaskKey: taskKey(h), taskCount: 1, openDecisionCount: 1,
+    });
+    expect(read('render --repo missing').taskCount).toBe(0);
+    expect(read('inbox list').decisions).toHaveLength(3);
+  });
+
+  it('shows snapshot-only, skew and partial coverage without inventing duration', () => {
+    read('card update --goal task');
+    read('card update --status done');
+    const path = join(home, 'events.jsonl');
+    const [first, last] = fs.readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    last.ts = '2000-01-01T00:00:00.000Z';
+    fs.writeFileSync(path, JSON.stringify(first) + '\n' + JSON.stringify(last) + '\n');
+    const skew = mount(run('render'));
+    expect(skew.root.text).toContain('Clock skew');
+    expect(skew.root.text).not.toMatch(/NaN|Infinity/);
+    expect(skew.data.tasks[0].spans[0].widthPct).toBe(0);
+    fs.writeFileSync(path, JSON.stringify(last) + '\n');
+    expect(mount(run('render')).root.text).toContain('Trace · partial');
+    fs.writeFileSync(path, '');
+    expect(mount(run('render')).root.text).toContain('Snapshot only · no recorded events');
+  });
+
+  it('publishes an exclusive private sibling and rejects existing, symlinked and store destinations', () => {
+    const link = vi.spyOn(fs, 'linkSync');
+    const result = read('render --out view.html');
+    const path = join(cwd, 'view.html');
+    expect(link).toHaveBeenCalledOnce();
+    expect(result.path).toBe(path);
+    expect(result.html).toBeUndefined();
+    const original = fs.readFileSync(path, 'utf8');
+    expect(fs.statSync(path).mode & 0o777).toBe(0o600);
+    expect(Buffer.byteLength(original)).toBe(result.bytes);
+    expect(() => read('render --out view.html')).toThrow(/EEXIST/);
+    expect(fs.readFileSync(path, 'utf8')).toBe(original);
+    expect(fs.readdirSync(cwd)).toEqual(['view.html']);
+    fs.symlinkSync(cwd, join(root, 'alias'));
+    fs.symlinkSync(path, join(cwd, 'existing.html'));
+    for (const bad of ['.bad.html', 'out.json', 'new/view.html', '../alias/view.html', '../state/output.html',
+      '../state/cards/output.html', 'existing.html']) expect(() => read('render --out ' + bad)).toThrow();
+    expect(() => attention(['render', '--cwd', cwd, '--out', ' view.html '])).toThrow('Invalid output path');
+    expect(fs.readFileSync(path, 'utf8')).toBe(original);
+    expect(run('render --out second.html').split('\n')).toHaveLength(1);
+  });
+
+  it('trims inactive history, preserves active traces and refuses oversized active payloads', () => {
+    read('metric log --task old --cohort treatment --human-min 1');
+    read('metric log --task recent --cohort treatment --human-min 2');
+    read('card update --goal active');
+    const path = join(home, 'events.jsonl');
+    const [metric, recent, active] = fs.readFileSync(path, 'utf8').trim().split('\n');
+    fs.writeFileSync(path, (metric + '\n').repeat(4000) + recent + '\n' + active + '\n');
+    const result = read('render --all');
+    expect(result.truncated).toBe(true);
+    expect(result.bytes).toBeLessThan(512 * 1024);
+    const { root, data } = mount(result.html);
+    expect(data.tasks.map((task: { taskId: string; events: unknown[] }) => [task.taskId, task.events.length]))
+      .toEqual([['main', 1], ['recent', 1], ['old', 0]]);
+    expect(root.text).toContain('History trimmed');
+    expect(root.text).toContain('active');
+    const event = JSON.parse(metric);
+    event.taskId = 'main';
+    fs.writeFileSync(path, active + '\n' + (JSON.stringify(event) + '\n').repeat(4000));
+    expect(() => read('render --out too-big.html')).toThrow(/RENDER_SIZE_LIMIT_EXCEEDED.*--repo.*--task/);
+    expect(fs.existsSync(join(cwd, 'too-big.html'))).toBe(false);
+  });
 });

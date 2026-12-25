@@ -2,17 +2,22 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { collectFacts, liveGit, liveSnapshot, workspace } from './attention-facts.ts';
+import { buildTrace, readTasks, runAudit } from './attention-observability.ts';
+import { publishVisual, renderStudio } from './attention-render.ts';
 import {
-  amount, appendMetric, budget, check, createDecision, decide, decisionFields, decisionId, handoffFields,
-  metricFields, metrics, narrative, scan, storeHome, taskId, taskKey, text, update,
-  type Card, type Decision, type Input, type Metric,
+  amount, appendMetric, budget, cardEvent, check, createDecision, decide, decisionFields, decisionId, events, handoffFields,
+  metricFields, metrics, narrative, reconcileCriteria, scan, storeHome, taskId, taskKey, text, update,
+  type Card, type Decision, type Handoff, type Input, type Metric,
 } from './attention-store.ts';
 
 const commands: Record<string, string> = {
   status: 'repo all wip-limit',
+  trace: 'repo task worktree-key',
+  audit: 'repo task worktree-key',
+  render: 'repo task worktree-key all wip-limit out title',
   'handoff set': 'stdin task goal mode boundary escalate done expected-revision wip-limit',
   'handoff show': 'task',
-  'card update': 'stdin task goal status done next risk claimed-check e2e-report review-run expected-revision',
+  'card update': 'stdin task goal status done next risk claimed-check how-to-verify e2e-report review-run expected-revision',
   'card show': 'task',
   'inbox add': 'stdin task title question severity option recommend rationale impact supersedes-id',
   'inbox list': 'repo all task',
@@ -30,8 +35,9 @@ const aliases: Record<string, string> = {
 const numbers = ['human-min', 'overhead-min', 'interrupts', 'recovery-sec', 'rework', 'escaped',
   'defect-window-hours', 'expected-revision', 'wip-limit'];
 function parse(args: string[], stdin?: string) {
-  const command = args[0] === 'status' ? 'status' : args.slice(0, 2).join(' ');
-  check(Object.hasOwn(commands, command), 'Expected attention status, handoff set|show, card update|show, inbox add|list|show|decide or metric log|summary');
+  const words = Object.hasOwn(commands, args[0]) ? 1 : 2;
+  const command = args.slice(0, words).join(' ');
+  check(Object.hasOwn(commands, command), 'Expected attention ' + Object.keys(commands).join(', '));
   const options: NonNullable<ParseArgsConfig['options']> = {};
   const fields = new Map<string, string>();
   for (const flag of ('cwd json no-orca ' + commands[command]).trim().split(' ')) {
@@ -41,7 +47,7 @@ function parse(args: string[], stdin?: string) {
       aliases[flag] ?? flag.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
     fields.set(flag, key);
   }
-  const { positionals, values } = parseArgs({ args: args.slice(command === 'status' ? 1 : 2), options, allowPositionals: true });
+  const { positionals, values } = parseArgs({ args: args.slice(words), options, allowPositionals: true });
   const needsId = command === 'inbox show' || command === 'inbox decide';
   check(positionals.length === (needsId ? 1 : 0), 'Invalid arguments for ' + command);
   const data: Input = {};
@@ -56,6 +62,7 @@ function parse(args: string[], stdin?: string) {
       obj = { ...narrative, ...rest };
     }
     const allowed = new Set([...fields.values()].filter(k => !['stdin', 'json', 'cwd'].includes(k)));
+    if (command === 'card update') allowed.add('criteriaChecks');
     for (const [key, value] of Object.entries(obj)) {
       check(allowed.has(key), 'Unknown input field: ' + key);
       data[key] = value;
@@ -106,8 +113,9 @@ function openIds(decisions: Decision[], scope: { worktreeKey: string; taskId: st
   return decisions.filter(d => d.status === 'open' && d.worktreeKey === scope.worktreeKey &&
     (scope.taskId === 'main' || scope.taskId === d.taskId)).map(d => d.id);
 }
-function overlay(cards: Card[], decisions: Decision[], warnings: string[]) {
+function overlay(cards: Card[], decisions: Decision[], handoffs: Handoff[], warnings: string[]) {
   const cache = new Map<string, ReturnType<typeof liveSnapshot>>();
+  const byTask = new Map(handoffs.map(h => [taskKey(h), h]));
   return cards.map(card => {
     const path = card.facts.worktreePath;
     const receipt = card.facts.verification;
@@ -119,11 +127,12 @@ function overlay(cards: Card[], decisions: Decision[], warnings: string[]) {
       catch { warnings.push('Cannot refresh Git for ' + path); cache.set(path, null); }
     }
     const liveOpenDecisionIds = openIds(decisions, card);
-    return { ...card, facts: { ...card.facts, openDecisionIds: liveOpenDecisionIds },
+    return { ...card, taskKey: taskKey(card), ...reconcileCriteria(byTask.get(taskKey(card)), card),
+      facts: { ...card.facts, openDecisionIds: liveOpenDecisionIds },
       liveGit: liveGit(card.facts, cache.get(path)!), liveOpenDecisionIds };
   });
 }
-type LiveCard = ReturnType<typeof overlay>[number];
+export type LiveCard = ReturnType<typeof overlay>[number];
 function cardLine(card: LiveCard) {
   // A dirty-file count cannot establish whether the same files changed since capture.
   const drift = card.liveGit.drift !== 'stale_dirty' ? card.liveGit.drift.toUpperCase() :
@@ -141,6 +150,10 @@ function renderCard(card: LiveCard) {
     '[Live Git] HEAD=' + (liveGit.headSha ?? 'unknown') +
     ' dirty=' + liveGit.dirtyFiles + ' revision=' + card.revision, 'Open decisions: ' + card.liveOpenDecisionIds.join(', '),
     '[Captured receipt] ' + receipt, '[Agent Summary] ' + agent.goal, ...agent.doneSummary,
+    ...(card.criteriaStatus.length ? ['[Criteria (self-reported)]', ...card.criteriaStatus.map(c =>
+      '- [' + c.status + '] ' + c.criterion + (c.extra ? ' (extra)' : '') +
+        ('evidence' in c && c.evidence ? ' — ' + c.evidence : ''))] : []),
+    ...(agent.howToVerify ? ['[How to verify] ' + agent.howToVerify] : []),
     ...agent.risks.map(s => 'Risk: ' + s), ...agent.claimedChecks.map(s => '[Unverified claim] ' + s),
     'Next: ' + agent.nextActionForHuman].join('\n');
 }
@@ -170,20 +183,64 @@ export function attention(args: string[], stdin?: string): string {
       ...(['baseline', 'treatment'] as const).map(k => k + ' n=' + result[k].count + ' ' + JSON.stringify(result[k].medians))].join('\n'));
   }
   if (command === 'metric log') {
+    const space = workspace(cwd);
     const event = metricFields({ taskId: 'main', kitOverheadMinutes: 0, unplannedInterrupts: 0, contextRecoverySec: 0,
       reworkCount: 0, escapedDefects: 0, defectWindowHours: 48, size: 'M', ...data,
-      recordedAt: new Date().toISOString(), repoName: workspace(cwd).repoName });
-    appendMetric(home, event);
+      recordedAt: new Date().toISOString(), repoName: space.repoName, worktreeKey: space.worktreeKey });
+    appendMetric(home, event, space, warnings);
     return render(event, 'Logged ' + event.cohort + ' ' + event.taskId);
   }
   if (command === 'inbox decide') {
-    const result = decide(home, id, data);
+    const result = decide(home, id, data, warnings);
     return render(result, decisionLine(result) + '\nresumeTarget: ' + JSON.stringify(result.resumeTarget));
   }
   if (command === 'inbox add') {
     const result = createDecision(home, { schemaVersion: 1, ...workspace(cwd),
-      taskId: taskId(data.taskId === undefined ? 'main' : data.taskId), ...decisionFields(data) });
+      taskId: taskId(data.taskId === undefined ? 'main' : data.taskId), ...decisionFields(data) }, warnings);
     return render(result, decisionLine(result));
+  }
+  if (command === 'trace' || command === 'audit' || command === 'render') {
+    const nowMs = Date.now();
+    const tasks = readTasks(home, warnings, data, workspace(cwd).worktreeKey);
+    const traces = tasks.map(task => buildTrace(task, nowMs));
+    for (const t of traces) {
+      if (t.coverage === 'partial') warnings.push('Partial trace ' + t.taskKey + ': ' + t.coverageNotes.join(', '));
+    }
+    if (command === 'render') {
+      const decisions = tasks.flatMap(t => t.decisions);
+      const handoffs = tasks.flatMap(t => t.handoff ?? []);
+      const cards = overlay(tasks.flatMap(t => t.card ?? []), decisions, handoffs, warnings);
+      const { html, ...metadata } = renderStudio({ nowMs, traces, cards, audit: runAudit(traces, nowMs),
+        budget: budget(cards, decisions, handoffs, limitFor(data)), all: data.all === true, warnings,
+        title: data.title === undefined ? 'Trace Studio' : text(data.title, 'title') });
+      if (data.out === undefined) return data.json ? JSON.stringify({ ...metadata, html }) : html;
+      const out = text(data.out, 'out', 4096);
+      check(out === data.out, 'Invalid output path');
+      const path = publishVisual(cwd, home, out, html);
+      return data.json ? JSON.stringify({ ...metadata, path }) :
+        [path, metadata.bytes + ' bytes', metadata.integrity, ...(metadata.truncated ? ['history trimmed'] : [])].join(' · ');
+    }
+    if (command === 'audit') {
+      const audit = runAudit(traces, nowMs);
+      const waits = audit.p0WaitStats;
+      const hits = audit.findings.filter(f => f.currentCount || f.historicalCount);
+      return render(audit, [...hits.map(f => [f.severity, f.code, 'current=' + f.currentCount,
+        'historical=' + f.historicalCount, f.tuningHint].join(' · ')),
+      'P0 resolved=' + waits.resolvedCount + ' median(min)=' + (waits.resolvedMedianMinutes ?? 'n/a') +
+        ' open=' + waits.openCount + ' max age(min)=' + (waits.openMaxAgeMinutes ?? 'n/a')].join('\n'));
+    }
+    const list = traces.map(({ taskKey, repoName, taskId, worktreeKey, eventCount, coverage, coverageNotes,
+      latestStatus, totalDurationSec, anomalyCodes }) => ({ taskKey, repoName, taskId, worktreeKey, eventCount,
+      coverage, coverageNotes, latestStatus, totalDurationSec, anomalyCodes }));
+    const lines = list.map(t => [t.repoName, t.taskKey, t.coverage, t.latestStatus ?? 'unknown',
+      t.eventCount + ' events', t.totalDurationSec + 's', ...t.anomalyCodes].join(' · '));
+    if (!data.taskId) return render({ tasks: list }, lines.join('\n') || 'No matching tasks');
+    const trace = traces[0];
+    const [card] = overlay(trace.card ? [trace.card] : [], trace.decisions, trace.handoff ? [trace.handoff] : [], warnings);
+    for (const span of trace.spans) lines.push([span.start, span.kind, span.durationSec + 's',
+      ...(span.clockSkew ? ['clock skew'] : []), ...span.anomalyCodes].join(' · '));
+    if (card) lines.push(renderCard(card));
+    return render({ ...trace, card }, lines.join('\n'));
   }
 
   const decisions = scan(home, 'decisions', warnings).filter(d => !data.repo || data.repo === d.repoName)
@@ -203,9 +260,10 @@ export function attention(args: string[], stdin?: string): string {
   const handoffs = scan(home, 'handoffs', warnings).filter(h => !data.repo || data.repo === h.repoName);
   if (command === 'status') {
     metrics(home, warnings);
+    events(home, warnings);
     const meter = budget(cards, decisions, handoffs, limitFor(data));
     const active = decisions.filter(d => data.all || (d.status === 'open' && d.severity !== 'P2_fyi'));
-    const live = overlay(cards, decisions, warnings).filter(c => data.all || c.narrative.status === 'ready_for_review');
+    const live = overlay(cards, decisions, handoffs, warnings).filter(c => data.all || c.narrative.status === 'ready_for_review');
     return render({ budget: meter, decisions: active, cards: live },
       ['Budget ' + meter.load + '/' + meter.limit, ...active.map(decisionLine), ...live.map(cardLine)].join('\n'));
   }
@@ -223,12 +281,17 @@ export function attention(args: string[], stdin?: string): string {
   }
   if (command === 'handoff set') {
     const limit = limitFor(data);
-    const result = update(home, 'handoffs', scope, expected, (old, revision) => ({
+    const { record: result, payload } = update(home, 'handoffs', scope, expected, (old, revision) => ({
       ...scope, ...space, revision, updatedAt: new Date().toISOString(),
       ...handoffFields({ mode: 'delivery', boundaries: [], escalateWhen: [], doneWhen: [], ...old, ...data }),
-    }));
-    const meter = budget(cards, decisions, [...handoffs, result], limit);
-    const budgetWarning = result.mode === 'delivery' && meter.load >= meter.limit ? 'OVER_BUDGET ' + meter.load + '/' + meter.limit : null;
+    }), warnings, h => {
+      const meter = budget(cards, decisions, [...handoffs, h], limit);
+      return { event: 'handoff.set', data: { revision: h.revision, mode: h.mode, boundaryCount: h.boundaries.length,
+        escalateWhenCount: h.escalateWhen.length, doneWhenCount: h.doneWhen.length, budgetLoad: meter.load,
+        budgetLimit: limit, overBudget: meter.load >= limit } };
+    });
+    const meter = { load: payload.data.budgetLoad, limit };
+    const budgetWarning = result.mode === 'delivery' && payload.data.overBudget ? 'OVER_BUDGET ' + meter.load + '/' + limit : null;
     return render({ ...result, budget: meter, budgetWarning },
       (budgetWarning ? budgetWarning + '\n' : '') + result.mode + ' ' + result.taskId + ' r' + result.revision + ' ' + result.goal);
   }
@@ -236,16 +299,16 @@ export function attention(args: string[], stdin?: string): string {
     const item = cards.find(c => taskKey(c) === key);
     if (!item && warnings.length) return render({ card: null }, 'Card unavailable');
     check(item, 'Card not found');
-    const [live] = overlay([item], decisions, warnings);
+    const [live] = overlay([item], decisions, handoffs, warnings);
     return render(live, renderCard(live));
   }
   const path = (key: string) => data[key] === undefined ? undefined : text(data[key], key, 4096);
   const facts = collectFacts(cwd, space, openIds(decisions, scope), data.noOrca === true, path('e2eReport'), path('reviewRun'));
-  const result = update(home, 'cards', scope, expected, (old, revision, currentHandoff) => ({
+  const { record: result, handoff: capturedHandoff } = update(home, 'cards', scope, expected, (old, revision, currentHandoff) => ({
     ...scope, revision, mode: currentHandoff?.mode ?? 'delivery', facts,
     narrative: narrative({ goal: currentHandoff?.goal.slice(0, 120), status: 'in_progress', doneSummary: [], risks: [],
       nextActionForHuman: '', ...old?.narrative, claimedChecks: [], ...data }),
-  }));
-  const [live] = overlay([result], decisions, warnings);
+  }), warnings, cardEvent);
+  const [live] = overlay([result], decisions, capturedHandoff ? [capturedHandoff] : [], warnings);
   return render(live, renderCard(live));
 }
