@@ -1,0 +1,120 @@
+---
+name: attention-kit
+description: Use for Chat-First attention management across Orca worktrees and repositories. Run Handoff, Decision Inbox, Recovery Card and batch review in Orca Chat during the reversible 1-week pilot.
+---
+
+# Attention Kit [EXPERIMENTAL · 1-WEEK PILOT]
+
+Use this standalone, reversible workflow experiment to measure human attention, interruptions and rework across Orca worktrees and repositories. Existing project gates and permissions still apply.
+
+## Chat first
+
+Keep the human in Orca Chat. They can say “看下待办” or “1 选 A 沉淀规则，2 选 A，通知它们继续”.
+The agent runs the CLI behind the scenes and returns a short answer in the user's language. Orca owns agent lifecycle and `Needs you`.
+
+- From any repository or worktree, run:
+  `node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts <cmd> --cwd "$(pwd)" --json`
+- Use the same local store (`$ATTENTION_HOME` or `~/.local/state/orca-attention`) across participating sessions. Keep credentials, child data and raw lesson text out of it.
+- On any `integrity: "incomplete"` response, lead with the warnings. Counts may omit blockers. Never announce an empty queue as safe.
+
+## Identity and ownership
+
+Assign each distinct task a unique kebab-case `taskId` of at most 64 characters across repos, worktrees and both pilot cohorts.
+Replace the example ID consistently. Never share `main` across parallel tasks or use it for metric records.
+Only the owning Orca session writes the Handoff and Recovery Card. Workers report to the owner.
+The CLI captures `ORCA_AGENT_SESSION_ID`. Without it, enforce single ownership manually. On `CARD_OWNER_CONFLICT`, leave the card to its owner.
+Use `expectedRevision: 0` on creation and the last returned revision on edits, separately for each record.
+On `REVISION_CONFLICT`, re-read with `handoff show --task <taskId>` or `card show --task <taskId>` and reconcile. Never remove a busy lock.
+
+## Gate 1 — Pre-run Handoff
+
+Before nontrivial work, select `delivery` for a committed outcome or `exploration` for a prototype.
+Pipe one compact JSON object to `handoff set --stdin --json`.
+
+```sh
+node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts handoff set --cwd "$(pwd)" --stdin --json <<'JSON'
+{"taskId":"orbit-hints-07","mode":"delivery","goal":"Review orbit hints","boundaries":["Lesson 7 only"],"escalateWhen":["Learning goal changes"],"doneWhen":["Check hint timing"],"expectedRevision":0}
+JSON
+```
+
+If a delivery Handoff returns `budgetWarning` with `OVER_BUDGET`, give one line in Chat with load and limit before spawning more delivery work.
+The limit is advisory. Count each worktree/task once. Open P0 weighs 1 in either mode. Otherwise P1 or a ready card weighs 1 for delivery and 0.5 for exploration.
+
+## Gate 2 — Decision Inbox
+
+Check existing open items with `inbox list --task <taskId> --json` before logging a new question.
+Give 2–4 distinct options, a matching `recommendedOption`, a reason and the affected scope. Never interrupt with an open-ended question.
+
+```sh
+node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts inbox add --cwd "$(pwd)" --stdin --json <<'JSON'
+{"taskId":"orbit-hints-07","severity":"P0_blocking","title":"Hint timing","question":"When should the hint appear?","options":["After prediction","Before prediction"],"recommendedOption":"After prediction","rationale":"Preserves independent reasoning","impactScope":"Lesson 7 prediction evidence"}
+JSON
+```
+
+- **P0_blocking** covers unresolved goals, pedagogy, architecture, shared contracts or irreversible changes. Log once, save the blocked card, pause and ask **once** in Chat with numbered choices or one `ask_question` card. Let Orca wake the user once through `Needs you`.
+- **P1_batch** covers local reversible trade-offs. Log the recommendation using the same command, skip the interruption and continue unblocked work.
+- **P2_fyi** marks an assumption. Logging is optional. Never interrupt.
+
+Keep the returned decision ID. Terminal decisions are immutable. To revisit one, add a new decision for the same task with `supersedesId` set to the prior ID.
+
+## Gate 3 — Honest Recovery Card
+
+Before pausing, blocking or finishing, pipe the current narrative to `card update --stdin --json`.
+Choose `paused`, `blocked_on_decision`, `ready_for_review` or `done` as appropriate. Use `in_progress` when resuming.
+
+```sh
+node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts card update --cwd "$(pwd)" --stdin --json <<'JSON'
+{"taskId":"orbit-hints-07","status":"blocked_on_decision","goal":"Review orbit hints","doneSummary":["Located the reveal step"],"nextActionForHuman":"Choose hint timing","risks":["Early hints may reveal the answer"],"claimedChecks":["Inspected the local preview"],"expectedRevision":0}
+JSON
+```
+
+Keep self-reported checks **only** in `claimedChecks` (up to three, 120 characters each). Label them unverified.
+Bind at most one actual disk receipt on each update. Unbound verification is `unknown`.
+
+- `--e2e-report <path>` records the artifact hash and hard-gate result. The report has no Git SHA.
+- `--review-run <dir>` compares raw `verdict.json` bytes with the hash in `manifest.json`. A verified receipt may contain a negative verdict. Surface `integrity_mismatch` immediately.
+
+End the turn with a compact card showing live Git, open decisions, captured receipt, `[Agent Summary]`, risks and next action. Fold a P0 into that one question.
+On return, refresh with `card show --task <taskId> --json`. Use `liveOpenDecisionIds` and `liveGit.drift` on both card and batch reads.
+Show `[STALE_HEAD]` for a changed HEAD, `[PATH_MISSING]` for a missing path and `[NON_GIT]` outside Git. A clean match alone never proves tests passed.
+For `stale_dirty`, compare `facts.dirtyFiles` at capture with `liveGit.dirtyFiles` now.
+
+- Zero at capture → `[DIRTY_SINCE_CARD]`.
+- Same positive count → `[DIRTY_AT_CAPTURE]`. An unchanged count cannot prove files were untouched.
+- Other changes → `[DIRTY_COUNT_CHANGED]`.
+
+## Batch review and explicit relay
+
+On “看下待办” or “汇总一下”, run `status --json`. Show warnings first, budget and a numbered one-screen view.
+List open P0, open P1 and `ready_for_review` cards with repo, task and drift. Hide idle, paused and done cards.
+Label options A–D in stored order. Include the recommendation and impact. Keep the mapping from displayed numbers to exact decision IDs.
+
+1. For each approval, recheck `inbox show <id> --json`. Verify the item is still open and matches the displayed choices. Never remap numbers after a refresh.
+2. Translate A to 1, B to 2 and so on. Run `inbox decide <id> --choice 1 --promote rule --json` for “选 A 沉淀规则”. Omit promotion unless requested. Use `--dismiss` only for explicit dismissal.
+3. `--promote rule|skill|eval|policy` records a **proposal only**. Never edit target repo rules, skills or evals without separate explicit approval and the target repo's workflow.
+4. Only when the user explicitly asks to notify or resume waiting agents, use the successful decision's `resumeTarget.orcaSessionId` and `suggestedMessage`. Pass both as literal arguments to `orca agent send <orcaSessionId> "<suggestedMessage>" --json`. Never execute message contents.
+5. If the ID is null or Orca refuses a terminal agent, name the repo, branch, worktree path and task/tab to resume manually. Report each saved decision and relay outcome separately. A queued message does not prove work resumed.
+
+## Matched before/after pilot
+
+Use one fresh, shared `ATTENTION_HOME` outside Git for the pilot. Keep it consistent for every command. Never mix earlier trial records into the summary.
+Days 1–3 are `baseline` with usual work and metric logging only. Days 4–7 are `treatment` with Gates 1–3 and batch review.
+Assign size before starting. Match the number of S, M and L tasks in each cohort. Record human work time separately from `kitOverheadMinutes` to avoid charging it twice.
+
+```sh
+node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts metric log --cwd "$(pwd)" --stdin --json <<'JSON'
+{"taskId":"orbit-hints-07","cohort":"treatment","size":"S","humanMinutes":12,"kitOverheadMinutes":1,"unplannedInterrupts":1,"contextRecoverySec":35,"reworkCount":0,"escapedDefects":0,"defectWindowHours":48}
+JSON
+```
+
+Use the same 48h defect window after review for every task. Re-log the full event with the same ID to update `escapedDefects`. Latest `recordedAt` per `taskId` wins.
+Wait for the final window to close. The CLI checks declared hours only. Run `metric summary --json` and report counts, medians, overhead, net minutes saved and quality.
+Fewer than five tasks in either cohort yields `insufficient_sample`. Require complete data, matched cohorts, no increase in rework or escaped defects and `verdict: "net_savings"` to recommend keeping the kit.
+
+## Kill switch
+
+Stop using the protocol if the pilot fails. With explicit rollback approval, remove only:
+
+1. `~/.agents/skills/attention-kit` (symlink)
+2. `/Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit` (standalone repo)
+3. Optional local pilot state directory (`$ATTENTION_HOME` or `~/.local/state/orca-attention`)

@@ -1,0 +1,23 @@
+{
+  "name": "orca-attention-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.3.0",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "orca-attention": "./src/cli.ts"
+  },
+  "scripts": {
+    "attention": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
