@@ -28,8 +28,8 @@ On `REVISION_CONFLICT`, re-read with `handoff show --task <taskId>` or `card sho
 
 ## Gate 1 — Pre-run Handoff
 
-Before nontrivial work, select `delivery` for a committed outcome or `exploration` for a prototype.
-Pipe one compact JSON object to `handoff set --stdin --json`.
+Do not require the human to write structured prompts. Infer and draft `mode` (`delivery` for a committed outcome, `exploration` for a prototype), `boundaries`, `escalateWhen` and at least one concrete `doneWhen` criterion from the user's request and repository context before calling `handoff set --stdin --json`.
+Never start a `delivery` task with an empty `doneWhen: []` (that blinds Gate 3 criteria reconciliation). For clear requests, show a compact 3-line Handoff summary in Chat and proceed; for ambiguous or high-risk `delivery` work, run one brief pre-run alignment check before locking the Handoff.
 
 ```sh
 node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts handoff set --cwd "$(pwd)" --stdin --json <<'JSON'
@@ -54,6 +54,8 @@ JSON
 - **P0_blocking** covers unresolved goals, pedagogy, architecture, shared contracts or irreversible changes. Log once, save the blocked card, pause and ask **once** in Chat with numbered choices or one `ask_question` card. Let Orca wake the user once through `Needs you`.
 - **P1_batch** covers local reversible trade-offs. Log the recommendation using the same command, skip the interruption and continue unblocked work.
 - **P2_fyi** marks an assumption. Logging is optional. Never interrupt.
+
+Use concrete `escalateWhen` anchors in Gate 1 to narrow judgment (for example: public API/CLI/schema contract changes, cross-module architectural shifts, irreversible migrations/deletions or changes to evaluation criteria). Treat triage as an RSI loop: inspect noisy P0 waits or avoidable rework via `audit`, and capture recurring misclassifications with `--promote rule` to sharpen future `escalateWhen` lists.
 
 Keep the returned decision ID. Terminal decisions are immutable. To revisit one, add a new decision for the same task with `supersedesId` set to the prior ID.
 

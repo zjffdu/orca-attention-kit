@@ -38,6 +38,19 @@ A workflow tool must prove net value rather than assume it.
 
 ---
 
+## Mental Model: Software 1.0 Verifying Software 2.0
+
+`orca-attention-kit` does not ask a second LLM to judge the first; it pairs probabilistic agent reasoning with deterministic code guardrails:
+
+| Layer | Owner | Determinism | Role |
+|---|---|---|---|
+| **Judgment & RSI calibration** | Agent (`SKILL.md`) | Probabilistic | Drafts Handoffs from natural language, triages `P0`/`P1`/`P2`, writes bounded summaries and sharpens future `escalateWhen` anchors via `audit` + `--promote rule`. |
+| **Invariants & verification** | CLI (`src/`) | Deterministic | Enforces locks, CAS revisions, closed-union `events.jsonl`, read-only Git fingerprints, raw-byte receipt hashes, `doneWhen` reconciliation and `integrity: "incomplete"` surfacing. |
+
+`card update` acts as a **task checkpoint**: `in_progress`, `paused` and `done` persist state silently for recovery and replay, while only `ready_for_review` and `blocked_on_decision` (with an open `P0_blocking` item) enter the human attention queue in Chat.
+
+---
+
 ## Core Invariants (Do Not Break)
 
 1. **No silent degradation**: any unreadable store file, corrupted JSONL line, or failed `events.jsonl` append MUST surface `integrity: "incomplete"` with warnings; never report an empty queue as safe when incomplete.
@@ -51,8 +64,14 @@ A workflow tool must prove net value rather than assume it.
 
 These constraints are accepted for the 1-week pilot and should be addressed before promoting the kit to permanent daily infrastructure:
 
-- **Soft protocol enforcement**: Gates 1–3 rely on LLM compliance; omitting `--expected-revision` currently bypasses CAS, missing `ORCA_AGENT_SESSION_ID` disables owner checks, and omitted `--task` defaults to `'main'`.
+- **Soft protocol enforcement & empty `doneWhen` (Q1 / Q6)**: Gates 1–3 rely on LLM compliance; omitting `--expected-revision` currently bypasses CAS, missing `ORCA_AGENT_SESSION_ID` disables owner checks, omitted `--task` defaults to `'main'`, and `handoff set` allows `doneWhen: []` (which blinds `reconcileCriteria` unless the agent drafts concrete criteria up front).
 - **Receipt scope and review verdicts (Q2 closed)**. `verify run --json -- <cmd> [args...]` captures a private `command_receipt`. Bind it on each `card update --command-receipt <id>` in the same worktree. Only passing commands with matching Git fingerprints qualify. `FAILED_COMMAND_RECEIPT` and `STALE_COMMAND_RECEIPT` distinguish failure from drift or unsupported inputs. Endpoint samples cannot observe edits reverted between samples. Local hashes detect corruption but provide no independent attestation. `e2e_report` remains artifact-only. A hash-verified `course_reviewer` verdict must match the passing allowlist. Other verdicts produce `FAILED_REVIEW_VERDICT` at handback. Legacy events with unknown acceptance cannot establish a verified close.
 - **Lagging WIP budget**: `budget()` counts `ready_for_review` cards and open P0/P1 decisions, not active `in_progress` delivery work, so it signals review congestion after the fact rather than capping parallel starts proactively.
 - **Dual-write divergence & unclosable promotion backlog**: entity JSON files and `events.jsonl` are written under separate locks without self-healing reconciliation, and because terminal decisions are immutable, `PROMOTION_BACKLOG` remains in `currentCount` indefinitely once raised.
 - **Pilot measurement bias**: self-reported timing metrics and sequential Days 1–3 vs Days 4–7 cohorts (`n >= 5`) are vulnerable to estimation noise and task-difficulty drift.
+
+### Next Evolution Candidates (Post-Pilot)
+
+- **D2 — Stricter CLI write guards**: require explicit `--task` (forbidding `'main'` on mutations), require `--expected-revision` on updates, and require `doneWhen.length >= 1` for `delivery` Handoffs (`Q6`).
+- **D3 — Leading WIP budget**: include active `in_progress` delivery work in `budget()` to warn before parallel starts saturate human review bandwidth.
+- **D4 — Closable promotion backlog**: add an append-only promotion closure event or tracker so applied proposals clear `PROMOTION_BACKLOG` while keeping terminal decisions immutable.

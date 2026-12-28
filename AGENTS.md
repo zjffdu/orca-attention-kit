@@ -18,7 +18,11 @@ skill instructions, [README examples](README.md) and [tests](src/attention.test.
 ## State and evidence
 
 - Scope handoffs and cards by `(worktreeKey, taskId)`. Preserve per-task locking, atomic writes, card ownership and separate revision checks for each record. Terminal decisions are immutable.
-- A failed append to `events.jsonl` can leave the primary write committed. Surface `integrity: "incomplete"` and warnings. Re-read the record before retrying.
+- Keep `verify run` execution outside locks, and run `card update` receipt loading, `worktreeKey` checks and `workspaceState` fingerprinting inside the per-task lock before committing.
+- Keep workspace inspection strictly read-only (`GIT_OPTIONAL_LOCKS=0`, `--no-textconv` on deep diffs) and use explicit `isGit` detection rather than `branch !== 'non-git'`. Keep ordinary unbound `card update` on lightweight `snapshot()` without imposing the 32 MiB diff cap.
+- Store command receipts privately under `$ATTENTION_HOME/receipts/` (`0700`/`0600`, atomic temp + `fsyncSync` + exclusive `linkSync`), open receipt and untracked files with `O_NOFOLLOW | O_NONBLOCK` + `fstatSync`, and validate `receiptSha256` and derived bindings on card reread.
+- Never persist raw command arguments or stdout/stderr into `$ATTENTION_HOME` or HTML; hash streams with incremental raw `Buffer` framing, keep `events.jsonl` a free-text-free closed union, and reap detached command process groups on timeout, output overflow, signals and parent-PID loss.
+- A failed append to `events.jsonl` can leave the primary write committed. Surface `integrity: "incomplete"` and warnings (including dropped appends on healthy observed streams in `status`). Re-read the record before retrying.
 - Keep agent claims, live Git observations and disk receipts distinct. A verified receipt can contain a failing verdict. A draft in Trace Studio grants no approval.
 - Keep pilot data and generated HTML outside Git. Use synthetic fixtures and never put credentials or personal data in test records.
 
