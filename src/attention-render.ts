@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { receiptText } from './attention-facts.ts';
 import { check } from './attention-store.ts';
 import type { LiveCard } from './attention.ts';
 import type { Trace, runAudit } from './attention-observability.ts';
@@ -35,7 +36,7 @@ function projectCard(card: LiveCard) {
   const v = facts.verification;
   const receipt = v.kind === 'none' ? 'Unknown · no disk receipt' : v.kind === 'e2e_report' ?
     'E2E · hard gates ' + (v.passedAllHardGates ? 'passed' : 'failed') + ' · artifact hash only, no Git SHA' :
-    'Review · ' + v.status + (v.verdict ? ' · ' + v.verdict : '');
+    receiptText(v);
   return { receipt, liveGit, dirtyAtCapture: facts.dirtyFiles, capturedHead: facts.headSha, branch: facts.branch,
     criteriaStatus, howToVerify: narrative.howToVerify, claims: narrative.claimedChecks,
     summary: narrative.doneSummary, risks: narrative.risks, next: narrative.nextActionForHuman };
@@ -453,7 +454,8 @@ const client = String.raw`
     const facts = div(grid,'box');
     add(facts,'h3','Live Git & captured receipt');
     const kv = div(facts,'kv');
-    pair(kv,'Drift',c.liveGit.drift);
+    pair(kv,'Drift',c.liveGit.drift + (c.liveGit.contentDrift === 'changed' ? ' · content changed' :
+      c.liveGit.contentDrift === 'unavailable' ? ' · content check unavailable' : ''));
     pair(kv,'Branch',c.branch);
     pair(kv,'HEAD',(c.capturedHead || '—').slice(0,10) + ' → ' + (c.liveGit.headSha || '—').slice(0,10));
     pair(kv,'Dirty files',c.dirtyAtCapture + ' → ' + c.liveGit.dirtyFiles);

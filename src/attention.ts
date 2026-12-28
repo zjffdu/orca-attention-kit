@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
-import { collectFacts, liveGit, liveSnapshot, workspace } from './attention-facts.ts';
-import { buildTrace, readTasks, runAudit } from './attention-observability.ts';
+import { collectFacts, liveGit, liveSnapshot, persistedWorkspace, receiptText, runVerifiedCommand, workspace, workspaceState } from './attention-facts.ts';
+import { buildTrace, coverageOf, indexTasks, readTasks, runAudit } from './attention-observability.ts';
 import { publishVisual, renderStudio } from './attention-render.ts';
 import {
   amount, appendMetric, budget, cardEvent, check, createDecision, decide, decisionFields, decisionId, events, handoffFields,
-  metricFields, metrics, narrative, reconcileCriteria, scan, storeHome, taskId, taskKey, text, update,
+  loadCommandReceipt, metricFields, metrics, saveCommandReceipt, narrative, reconcileCriteria, scan, storeHome, taskId, taskKey, text, update,
   type Card, type Decision, type Handoff, type Input, type Metric,
 } from './attention-store.ts';
 
@@ -15,9 +15,10 @@ const commands: Record<string, string> = {
   trace: 'repo task worktree-key',
   audit: 'repo task worktree-key',
   render: 'repo task worktree-key all wip-limit out title',
+  'verify run': 'timeout-ms label',
   'handoff set': 'stdin task goal mode boundary escalate done expected-revision wip-limit',
   'handoff show': 'task',
-  'card update': 'stdin task goal status done next risk claimed-check how-to-verify e2e-report review-run expected-revision',
+  'card update': 'stdin task goal status done next risk claimed-check how-to-verify e2e-report review-run command-receipt expected-revision',
   'card show': 'task',
   'inbox add': 'stdin task title question severity option recommend rationale impact supersedes-id',
   'inbox list': 'repo all task',
@@ -33,7 +34,7 @@ const aliases: Record<string, string> = {
   interrupts: 'unplannedInterrupts', 'recovery-sec': 'contextRecoverySec', rework: 'reworkCount', escaped: 'escapedDefects',
 };
 const numbers = ['human-min', 'overhead-min', 'interrupts', 'recovery-sec', 'rework', 'escaped',
-  'defect-window-hours', 'expected-revision', 'wip-limit'];
+  'defect-window-hours', 'expected-revision', 'wip-limit', 'timeout-ms'];
 function parse(args: string[], stdin?: string) {
   const words = Object.hasOwn(commands, args[0]) ? 1 : 2;
   const command = args.slice(0, words).join(' ');
@@ -47,7 +48,11 @@ function parse(args: string[], stdin?: string) {
       aliases[flag] ?? flag.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
     fields.set(flag, key);
   }
-  const { positionals, values } = parseArgs({ args: args.slice(words), options, allowPositionals: true });
+  const verify = command === 'verify run';
+  const separator = verify ? args.indexOf('--', words) : args.length;
+  check(!verify || separator >= words, 'Expected -- before command');
+  const argv = args.slice(separator + 1);
+  const { positionals, values } = parseArgs({ args: args.slice(words, separator), options, allowPositionals: !verify });
   const needsId = command === 'inbox show' || command === 'inbox decide';
   check(positionals.length === (needsId ? 1 : 0), 'Invalid arguments for ' + command);
   const data: Input = {};
@@ -74,7 +79,7 @@ function parse(args: string[], stdin?: string) {
   }
   if ('dismiss' in data) check(typeof data.dismiss === 'boolean', 'Invalid dismiss');
   if ('noOrca' in data) check(typeof data.noOrca === 'boolean', 'Invalid noOrca');
-  return { command, data, id: needsId ? decisionId(positionals[0]) : '', cwd: resolve(String(values.cwd ?? process.cwd())) };
+  return { command, data, argv, id: needsId ? decisionId(positionals[0]) : '', cwd: resolve(String(values.cwd ?? process.cwd())) };
 }
 
 function median(values: number[]) {
@@ -114,6 +119,7 @@ function openIds(decisions: Decision[], scope: { worktreeKey: string; taskId: st
     (scope.taskId === 'main' || scope.taskId === d.taskId)).map(d => d.id);
 }
 function overlay(cards: Card[], decisions: Decision[], handoffs: Handoff[], warnings: string[]) {
+  const fingerprints = new Map<string, string | null>();
   const cache = new Map<string, ReturnType<typeof liveSnapshot>>();
   const byTask = new Map(handoffs.map(h => [taskKey(h), h]));
   return cards.map(card => {
@@ -126,10 +132,19 @@ function overlay(cards: Card[], decisions: Decision[], handoffs: Handoff[], warn
       try { cache.set(path, liveSnapshot(path)); }
       catch { warnings.push('Cannot refresh Git for ' + path); cache.set(path, null); }
     }
+    let contentDrift: 'changed' | 'unchanged' | 'unavailable' | undefined;
+    if (receipt.kind === 'command_receipt' && receipt.capturedWorkspaceSha256 !== null) {
+      if (!fingerprints.has(path)) {
+        try { fingerprints.set(path, cache.get(path)?.isGit ? workspaceState(path, true).workspaceSha256 : null); }
+        catch { warnings.push('Cannot fingerprint ' + path); fingerprints.set(path, null); }
+      }
+      const live = fingerprints.get(path);
+      contentDrift = !live ? 'unavailable' : live === receipt.capturedWorkspaceSha256 ? 'unchanged' : 'changed';
+    }
     const liveOpenDecisionIds = openIds(decisions, card);
     return { ...card, taskKey: taskKey(card), ...reconcileCriteria(byTask.get(taskKey(card)), card),
       facts: { ...card.facts, openDecisionIds: liveOpenDecisionIds },
-      liveGit: liveGit(card.facts, cache.get(path)!), liveOpenDecisionIds };
+      liveGit: { ...liveGit(card.facts, cache.get(path)!), contentDrift }, liveOpenDecisionIds };
   });
 }
 export type LiveCard = ReturnType<typeof overlay>[number];
@@ -137,7 +152,9 @@ function cardLine(card: LiveCard) {
   // A dirty-file count cannot establish whether the same files changed since capture.
   const drift = card.liveGit.drift !== 'stale_dirty' ? card.liveGit.drift.toUpperCase() :
     !card.facts.dirtyFiles ? 'DIRTY_SINCE_CARD' :
-    card.facts.dirtyFiles === card.liveGit.dirtyFiles ? 'DIRTY_AT_CAPTURE' : 'DIRTY_COUNT_CHANGED';
+    card.facts.dirtyFiles !== card.liveGit.dirtyFiles ? 'DIRTY_COUNT_CHANGED' :
+    card.liveGit.contentDrift === 'changed' ? 'DIRTY_CONTENT_CHANGED' :
+    card.liveGit.contentDrift === 'unavailable' ? 'DIRTY_CONTENT_UNAVAILABLE' : 'DIRTY_AT_CAPTURE';
   return '[' + drift + '] ' + [card.facts.repoName, card.taskId, card.mode, card.narrative.status,
     card.narrative.goal, 'open=' + card.liveOpenDecisionIds.length].join(' · ');
 }
@@ -145,7 +162,7 @@ function renderCard(card: LiveCard) {
   const { facts, narrative: agent, liveGit } = card;
   const v = facts.verification;
   const receipt = v.kind === 'e2e_report' ? v.appId + ' hard gates=' + v.passedAllHardGates + ' ' + v.bindingNote :
-    v.kind === 'course_reviewer' ? v.status + ' ' + (v.verdict ?? '') : 'unknown';
+    v.kind === 'none' ? 'unknown' : receiptText(v);
   return [cardLine(card), '[Captured Git] ' + facts.branch + ' HEAD=' + (facts.headSha ?? 'unknown'),
     '[Live Git] HEAD=' + (liveGit.headSha ?? 'unknown') +
     ' dirty=' + liveGit.dirtyFiles + ' revision=' + card.revision, 'Open decisions: ' + card.liveOpenDecisionIds.join(', '),
@@ -167,13 +184,19 @@ function limitFor(data: Input) {
 }
 
 export function attention(args: string[], stdin?: string): string {
-  const { command, data, id, cwd } = parse(args, stdin);
+  const { command, data, argv, id, cwd } = parse(args, stdin);
   const home = storeHome();
   const warnings: string[] = [];
   function render(value: object, body = JSON.stringify(value, null, 2)) {
     const integrity = warnings.length ? 'incomplete' : 'complete';
     if (data.json) return JSON.stringify({ ...value, integrity, warnings });
     return (warnings.length ? '⚠ INCOMPLETE — ' + warnings.join(' | ') + '\n' : '') + body;
+  }
+  if (command === 'verify run') {
+    const label = data.label === undefined ? undefined : text(data.label, 'label', 80);
+    const payload = runVerifiedCommand(cwd, workspace(cwd), argv, amount(data.timeoutMs ?? 300000, 'timeout-ms', true), label);
+    const result = saveCommandReceipt(home, payload);
+    return render(result, result.id + ' · ' + result.commandSummary + (result.passed ? ' passed' : ' failed'));
   }
   if (command === 'metric summary') {
     const events = metrics(home, warnings);
@@ -195,7 +218,7 @@ export function attention(args: string[], stdin?: string): string {
     return render(result, decisionLine(result) + '\nresumeTarget: ' + JSON.stringify(result.resumeTarget));
   }
   if (command === 'inbox add') {
-    const result = createDecision(home, { schemaVersion: 1, ...workspace(cwd),
+    const result = createDecision(home, { schemaVersion: 1, ...persistedWorkspace(workspace(cwd)),
       taskId: taskId(data.taskId === undefined ? 'main' : data.taskId), ...decisionFields(data) }, warnings);
     return render(result, decisionLine(result));
   }
@@ -260,7 +283,15 @@ export function attention(args: string[], stdin?: string): string {
   const handoffs = scan(home, 'handoffs', warnings).filter(h => !data.repo || data.repo === h.repoName);
   if (command === 'status') {
     metrics(home, warnings);
-    events(home, warnings);
+    const beforeEvents = warnings.length;
+    const stream = events(home, warnings);
+    if (warnings.length === beforeEvents) {
+      const selected = stream.filter(e => !data.repo || data.repo === e.repoName);
+      for (const task of indexTasks(handoffs, cards, decisions, selected).tasks.values()) {
+        const { coverage, coverageNotes } = coverageOf(task);
+        if (coverage === 'partial') warnings.push('Partial trace ' + task.taskKey + ': ' + coverageNotes.join(', '));
+      }
+    }
     const meter = budget(cards, decisions, handoffs, limitFor(data));
     const active = decisions.filter(d => data.all || (d.status === 'open' && d.severity !== 'P2_fyi'));
     const live = overlay(cards, decisions, handoffs, warnings).filter(c => data.all || c.narrative.status === 'ready_for_review');
@@ -282,7 +313,7 @@ export function attention(args: string[], stdin?: string): string {
   if (command === 'handoff set') {
     const limit = limitFor(data);
     const { record: result, payload } = update(home, 'handoffs', scope, expected, (old, revision) => ({
-      ...scope, ...space, revision, updatedAt: new Date().toISOString(),
+      ...scope, ...persistedWorkspace(space), revision, updatedAt: new Date().toISOString(),
       ...handoffFields({ mode: 'delivery', boundaries: [], escalateWhen: [], doneWhen: [], ...old, ...data }),
     }), warnings, h => {
       const meter = budget(cards, decisions, [...handoffs, h], limit);
@@ -303,12 +334,16 @@ export function attention(args: string[], stdin?: string): string {
     return render(live, renderCard(live));
   }
   const path = (key: string) => data[key] === undefined ? undefined : text(data[key], key, 4096);
-  const facts = collectFacts(cwd, space, openIds(decisions, scope), data.noOrca === true, path('e2eReport'), path('reviewRun'));
-  const { record: result, handoff: capturedHandoff } = update(home, 'cards', scope, expected, (old, revision, currentHandoff) => ({
-    ...scope, revision, mode: currentHandoff?.mode ?? 'delivery', facts,
-    narrative: narrative({ goal: currentHandoff?.goal.slice(0, 120), status: 'in_progress', doneSummary: [], risks: [],
-      nextActionForHuman: '', ...old?.narrative, claimedChecks: [], ...data }),
-  }), warnings, cardEvent);
+  const { record: result, handoff: capturedHandoff } = update(home, 'cards', scope, expected, (old, revision, currentHandoff) => {
+    const e2e = path('e2eReport'), review = path('reviewRun'), receiptId = path('commandReceipt');
+    check([e2e, review, receiptId].filter(Boolean).length <= 1, 'Bind only one receipt');
+    const receipt = receiptId ? loadCommandReceipt(home, receiptId) : undefined;
+    if (receipt) check(receipt.worktreeKey === worktreeKey, 'Command receipt belongs to another worktree');
+    const facts = collectFacts(cwd, space, openIds(decisions, scope), data.noOrca === true, e2e, review, receipt);
+    return { ...scope, revision, mode: currentHandoff?.mode ?? 'delivery', facts,
+      narrative: narrative({ goal: currentHandoff?.goal.slice(0, 120), status: 'in_progress', doneSummary: [], risks: [],
+        nextActionForHuman: '', ...old?.narrative, claimedChecks: [], ...data }) };
+  }, warnings, cardEvent);
   const [live] = overlay([result], decisions, capturedHandoff ? [capturedHandoff] : [], warnings);
   return render(live, renderCard(live));
 }

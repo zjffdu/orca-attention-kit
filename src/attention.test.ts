@@ -581,7 +581,7 @@ describe('pilot observability', () => {
     read('card update --status ready_for_review --review-run . --how-to-verify run-check', {
       criteriaChecks: [{ criterion: 'check-a', status: 'met' }, { criterion: 'check-b', status: 'met' }],
     });
-    expect(trace().currentCodes).toEqual([]);
+    expect(trace().currentCodes).toEqual(['FAILED_REVIEW_VERDICT']);
     expect(finding('INTEGRITY_MISMATCH').currentCount).toBe(0);
     expect(finding('FAILED_E2E_GATES').currentCount).toBe(0);
   });
@@ -687,7 +687,8 @@ describe('observability CLI edge cases', () => {
     const path = join(home, 'events.jsonl');
     const rawEvents = fs.readFileSync(path, 'utf8');
     expect(rawEvents).not.toContain('private-review');
-    expect(read('trace --task main')).toMatchObject({ eventCount: 2, spans: [{ kind: 'verified_close' }] });
+    expect(replay()).toMatchObject({ eventCount: 2, currentCodes: expect.arrayContaining(['FAILED_REVIEW_VERDICT']),
+      spans: [{ kind: 'agent_work' }] });
     fs.renameSync(path, join(home, 'backup'));
     fs.symlinkSync(join(home, 'backup'), path);
     expect(read('card update')).toMatchObject({ revision: 3, integrity: 'incomplete' });
@@ -870,4 +871,438 @@ describe('Trace Studio', () => {
     expect(() => read('render --out too-big.html')).toThrow(/RENDER_SIZE_LIMIT_EXCEEDED.*--repo.*--task/);
     expect(fs.existsSync(join(cwd, 'too-big.html'))).toBe(false);
   });
+});
+
+function execArgv(args: string[], dir = cwd) {
+  return JSON.parse(attention(['verify', 'run', '--cwd', dir, '--json', ...args]));
+}
+function verify(script = '', ...args: string[]) {
+  return execArgv(['--', process.execPath, '-e', script, '--', ...args]);
+}
+function initRepo() {
+  git('init', '-b', 'non-git');
+  fs.writeFileSync(join(cwd, 'tracked'), 'initial');
+  git('add', '.');
+  git('commit', '-m', 'initial');
+}
+const bind = (id: string, status = 'done') =>
+  read('card update --goal demo --how-to-verify rerun --status ' + status + ' --command-receipt ' + id);
+const receiptFile = (id: string) => join(home, 'receipts', id + '.json');
+const replay = () => read('trace --task main');
+const closes = () => replay().spans.some((s: { kind: string }) => s.kind === 'verified_close');
+
+describe('command verification', () => {
+  it('runs verbatim in a nested package, frames raw bytes and closes with private evidence', () => {
+    initRepo();
+    const nested = join(cwd, 'pkg');
+    fs.mkdirSync(nested);
+    const args = ['--json', 'a b', '', ';touch surprise', '$(touch surprise)', '`touch surprise`'];
+    const script = 'if (process.cwd() !== ' + JSON.stringify(nested) +
+      ' || JSON.stringify(process.argv.slice(1)) !== ' + JSON.stringify(JSON.stringify(args)) +
+      ') process.exit(3); process.stdout.write(Buffer.from([255])); process.stderr.write(Buffer.from([0]))';
+    const inventory = () => fs.readdirSync(join(cwd, '.git/objects'), { recursive: true }).sort();
+    const before = inventory();
+    const r = execArgv(['--', process.execPath, '-e', script, '--', ...args], nested);
+    expect(r).toMatchObject({ integrity: 'complete', warnings: [], cwd: nested, branch: 'non-git', isGit: true,
+      headSha: git('rev-parse', 'HEAD'), dirtyFiles: 0, exitCode: 0, signal: null, timedOut: false,
+      passed: true, stdoutBytes: 1, stderrBytes: 1, durationMs: expect.any(Number) });
+    const digest = (a: number, b: number) => createHash('sha256').update('stdout:1\n').update(Buffer.from([a]))
+      .update('\nstderr:1\n').update(Buffer.from([b])).digest('hex');
+    expect(r.outputSha256).toBe(digest(255, 0));
+    for (const [a, b] of [[254, 0], [255, 1]]) {
+      expect(verify('process.stdout.write(Buffer.from([' + a + ']));process.stderr.write(Buffer.from([' + b + ']))')
+        .outputSha256).toBe(digest(a, b));
+    }
+    expect(git('status', '--porcelain')).toBe('');
+    expect(inventory()).toEqual(before);
+    expect(fs.statSync(receiptFile(r.id)).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(join(home, 'receipts')).mode & 0o777).toBe(0o700);
+    read('handoff set --goal demo --boundary pkg --done checks');
+    read('card update --status ready_for_review --how-to-verify rerun', {
+      commandReceipt: r.id, criteriaChecks: [{ criterion: 'checks', status: 'met' }],
+    });
+    expect(bind(r.id).facts.verification).toMatchObject({ receiptId: r.id, bindingStatus: 'matched', passed: true });
+    expect(closes()).toBe(true);
+    expect(replay().currentCodes).toEqual([]);
+    expect(read('audit')).toMatchObject({ integrity: 'complete', warnings: [] });
+    fs.writeFileSync(join(cwd, 'tracked'), 'after');
+    expect(read('card show').liveGit.contentDrift).toBe('changed');
+    expect(closes()).toBe(true);
+  });
+});
+
+describe('workspace fingerprint', () => {
+  it.each(['unstaged', 'staged', 'deleted', 'added', 'untracked edit', 'untracked deletion', 'HEAD'])(
+    'checks dirty bytes and detects %s drift before done', (change) => {
+      initRepo();
+      const file = join(cwd, 'tracked'), other = join(cwd, 'other');
+      fs.writeFileSync(file, 'dirty');
+      if (change === 'staged') git('add', 'tracked');
+      else fs.writeFileSync(other, 'private');
+      const objects = () => fs.readdirSync(join(cwd, '.git/objects'), { recursive: true }).sort();
+      const before = objects(), index = fs.readFileSync(join(cwd, '.git/index'));
+      const r = verify();
+      expect(objects()).toEqual(before);
+      expect(fs.readFileSync(join(cwd, '.git/index'))).toEqual(index);
+      expect(fs.readFileSync(file, 'utf8')).toBe('dirty');
+      if (change !== 'staged') expect(fs.readFileSync(other, 'utf8')).toBe('private');
+      const ready = bind(r.id, 'ready_for_review');
+      expect(ready.facts.verification.bindingStatus).toBe('matched');
+      expect(ready.liveGit.contentDrift).toBe('unchanged');
+      switch (change) {
+        case 'unstaged': fs.writeFileSync(file, 'other'); break;
+        case 'staged': fs.writeFileSync(file, 'other'); git('add', 'tracked'); break;
+        case 'deleted': fs.unlinkSync(file); break;
+        case 'added': fs.writeFileSync(join(cwd, 'new'), 'added'); break;
+        case 'untracked edit': fs.writeFileSync(other, 'another'); break;
+        case 'untracked deletion': fs.unlinkSync(other); break;
+        case 'HEAD': git('commit', '--allow-empty', '-m', 'change'); break;
+      }
+      expect(bind(r.id).facts.verification).toMatchObject({ bindingStatus: 'stale',
+        staleReason: change === 'HEAD' ? 'head_changed' : 'workspace_changed' });
+      expect(replay().currentCodes).toEqual(['STALE_COMMAND_RECEIPT']);
+      expect(closes()).toBe(false);
+      expect(mount(run('render')).root.text).toContain('STALE_COMMAND_RECEIPT');
+    }, 15000);
+
+  it('preserves a passing dirty close and distinguishes unavailable live comparisons', () => {
+    initRepo();
+    const file = join(cwd, 'other');
+    fs.writeFileSync(file, 'a');
+    read('card update --goal demo');
+    const r = verify();
+    expect(bind(r.id).liveGit.contentDrift).toBe('unchanged');
+    expect(closes()).toBe(true);
+    fs.writeFileSync(file, 'b');
+    expect(run('card show')).toContain('[DIRTY_CONTENT_CHANGED]');
+    expect(run('status --all')).toContain('[DIRTY_CONTENT_CHANGED]');
+    expect(mount(run('render')).root.text).toContain('content changed');
+    fs.truncateSync(file, 16 * 1024 * 1024 + 1);
+    expect(read('card show').liveGit.contentDrift).toBe('unavailable');
+    expect(run('trace --task main')).toContain('[DIRTY_CONTENT_UNAVAILABLE]');
+    expect(mount(run('render')).root.text).toContain('content check unavailable');
+    expect(closes()).toBe(true);
+    expect(bind(r.id).facts.verification.staleReason).toBe('fingerprint_unsupported');
+    expect(bind(verify().id).facts.verification.staleReason).toBe('fingerprint_unsupported');
+    expect(read('card update').integrity).toBe('complete');
+  }, 20000);
+
+  it.each(['tracked', 'new'])('rejects a command that edits %s during the run', name => {
+    initRepo();
+    const r = verify('require("node:fs").writeFileSync("' + name + '","changed")');
+    expect(r).toMatchObject({ passed: true, mutatedDuringRun: true });
+    expect(bind(r.id).facts.verification.staleReason).toBe('mutated_during_run');
+    expect(replay().currentCodes).toContain('STALE_COMMAND_RECEIPT');
+  });
+
+  it.each(['--assume-unchanged', '--skip-worktree', 'submodule', 'nested', 'fifo'])(
+    'fails closed for %s without blocking normal cards', kind => {
+      initRepo();
+      if (kind === 'submodule') git('update-index', '--add', '--cacheinfo', '160000,' + git('rev-parse', 'HEAD') + ',sub');
+      else if (kind === 'nested') git('init', 'inner');
+      else if (kind === 'fifo') expect(spawnSync('mkfifo', [join(cwd, 'pipe')]).status).toBe(0);
+      else git('update-index', kind, 'tracked');
+      const r = verify();
+      expect(r).toMatchObject({ workspaceSha256: null, fingerprintComplete: false });
+      expect(bind(r.id).facts.verification).toMatchObject({ bindingStatus: 'stale', staleReason: 'fingerprint_unsupported' });
+      expect(read('card update').integrity).toBe('complete');
+    }, 10000);
+
+  it('does not invoke cached textconv on either diff', () => {
+    initRepo();
+    fs.writeFileSync(join(cwd, '.gitattributes'), 'tracked diff=probe\n');
+    git('config', 'diff.probe.textconv', 'touch textconv-used && cat');
+    git('config', 'diff.probe.cachetextconv', 'true');
+    fs.writeFileSync(join(cwd, 'tracked'), 'staged');
+    git('add', 'tracked');
+    fs.writeFileSync(join(cwd, 'tracked'), 'unstaged');
+    const objects = () => fs.readdirSync(join(cwd, '.git/objects'), { recursive: true }).sort();
+    const before = objects();
+    expect(bind(verify().id).facts.verification.bindingStatus).toBe('matched');
+    expect(fs.existsSync(join(cwd, 'textconv-used'))).toBe(false);
+    expect(objects()).toEqual(before);
+  }, 10000);
+
+  it('captures inside the lock after a contending edit', async () => {
+    initRepo();
+    const r = verify();
+    const lock = join(home, '.locks', r.worktreeKey + '--main.lock');
+    fs.writeFileSync(lock, JSON.stringify({ host: hostname(), pid: process.pid }));
+    const child = spawn(process.execPath, [cli, 'card', 'update', '--goal', 'demo', '--status', 'done',
+      '--command-receipt', r.id, '--json'], { cwd });
+    let output = '';
+    child.stdout.on('data', chunk => output += chunk);
+    const done = new Promise(resolve => child.on('close', resolve));
+    await new Promise(resolve => setTimeout(resolve, 750));
+    fs.writeFileSync(join(cwd, 'tracked'), 'during wait');
+    fs.unlinkSync(lock);
+    expect(await done).toBe(0);
+    expect(JSON.parse(output).facts.verification.bindingStatus).toBe('stale');
+    expect(replay().currentCodes).toContain('STALE_COMMAND_RECEIPT');
+  }, 10000);
+});
+
+describe('receipt trust boundaries', () => {
+  it('rejects another worktree at the same commit and conflicting receipt inputs without writing', () => {
+    initRepo();
+    const r = verify();
+    const sibling = join(root, 'sibling');
+    git('worktree', 'add', '--detach', sibling, 'HEAD');
+    const before = read('card update --goal demo');
+    const log = join(home, 'events.jsonl'), history = fs.readFileSync(log);
+    expect(() => attention(['card', 'update', '--goal', 'demo', '--cwd', sibling, '--command-receipt', r.id]))
+      .toThrow('another worktree');
+    for (const flag of ['--review-run', '--e2e-report']) {
+      expect(() => read('card update ' + flag + ' .', { commandReceipt: r.id })).toThrow('Bind only one');
+      expect(() => read('card update ' + flag + ' . --command-receipt ' + r.id)).toThrow('Bind only one');
+    }
+    expect(fs.readdirSync(join(home, 'cards'))).toEqual([taskKey(before) + '.json']);
+    expect(read('card show').revision).toBe(before.revision);
+    expect(fs.readFileSync(log)).toEqual(history);
+    read('card update', { commandReceipt: r.id, claimedChecks: ['claim'] });
+    expect(read('card update')).toMatchObject({ narrative: { claimedChecks: [] },
+      facts: { verification: { kind: 'none', status: 'unknown' } } });
+    expect(replay().events[1].data).toMatchObject({ verificationKind: 'command_receipt', claimedChecksCount: 1 });
+  }, 12000);
+
+  it('refuses missing, swapped, truncated, tampered, linked and nonregular receipts', () => {
+    const a = verify(), b = verify();
+    const file = receiptFile(a.id), other = receiptFile(b.id);
+    const original = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const invalid of ['../' + a.id, 'rcpt-11111111-00000000']) expect(() => bind(invalid)).toThrow();
+    for (const bad of ['{', '{}', fs.readFileSync(other, 'utf8'), JSON.stringify({ ...original, durationMs: 123456 })]) {
+      fs.writeFileSync(file, bad);
+      expect(() => bind(a.id)).toThrow();
+    }
+    fs.unlinkSync(file);
+    fs.symlinkSync(other, file);
+    expect(() => bind(a.id)).toThrow();
+    fs.unlinkSync(file);
+    fs.linkSync(other, file);
+    expect(() => bind(b.id)).toThrow('Unsafe');
+    fs.unlinkSync(file);
+    expect(spawnSync('mkfifo', [file]).status).toBe(0);
+    const result = spawnSync(process.execPath, [cli, 'card', 'update', '--goal', 'demo', '--command-receipt', a.id],
+      { cwd, encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Unsafe command receipt');
+    expect(fs.readdirSync(join(home, 'cards'))).toEqual([]);
+  });
+
+  it('publishes privately under umask 000 and cleans failed publication', () => {
+    const cliRun = spawnSync(process.execPath, ['-e',
+      'process.umask(0); import(process.argv[1])',
+      cli, 'verify', 'run', '--json', '--', process.execPath, '-e', ''], { cwd, encoding: 'utf8' });
+    expect(cliRun.stderr).toBe('');
+    const r = JSON.parse(cliRun.stdout);
+    expect(fs.statSync(receiptFile(r.id)).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(join(home, 'receipts')).mode & 0o777).toBe(0o700);
+    vi.spyOn(fs, 'linkSync').mockImplementationOnce(() => { throw new Error('publish fault'); });
+    expect(() => verify()).toThrow('publish fault');
+    expect(fs.readdirSync(join(home, 'receipts'))).toEqual([r.id + '.json']);
+  });
+
+  it('rejects valid-format substitutions and derived flips on card reread', () => {
+    initRepo();
+    const r = verify();
+    fs.writeFileSync(join(cwd, 'tracked'), 'drift');
+    const card = bind(r.id);
+    const path = join(home, 'cards', taskKey(card) + '.json');
+    const initial = fs.readFileSync(path, 'utf8');
+    for (const patch of [{ commandSha256: 'b'.repeat(64) }, { receiptId: 'rcpt-22222222-aaaaaaaa' },
+      { bindingStatus: 'matched', staleReason: 'none' }, { passed: false }]) {
+      const row = JSON.parse(initial);
+      Object.assign(row.facts.verification, patch);
+      fs.writeFileSync(path, JSON.stringify(row));
+      expect(read('card show')).toMatchObject({ card: null, integrity: 'incomplete', warnings: [expect.stringMatching(/invalid cards/)] });
+      expect(read('audit').integrity).toBe('incomplete');
+    }
+  }, 12000);
+
+  it('keeps the primary revision and flags a dropped append on a healthy observed stream', () => {
+    read('handoff set --goal demo');
+    const r = verify();
+    const log = join(home, 'events.jsonl');
+    const prior = fs.readFileSync(log);
+    fs.chmodSync(log, 0o644);
+    const card = bind(r.id);
+    expect(card).toMatchObject({ revision: 1, integrity: 'incomplete', warnings: [expect.stringMatching(/Primary record/)] });
+    fs.chmodSync(log, 0o600);
+    expect(fs.readFileSync(log)).toEqual(prior);
+    expect(read('card show').revision).toBe(1);
+    for (const cmd of ['status', 'trace --task main', 'audit']) {
+      expect(read(cmd)).toMatchObject({ integrity: 'incomplete', warnings: [expect.stringContaining('Card revision differs')] });
+    }
+  });
+
+  it('binds outside Git without granting closure and detects git init at the same path', () => {
+    const r = verify();
+    expect(r).toMatchObject({ isGit: false, headSha: null, workspaceSha256: null });
+    read('card update --goal demo');
+    expect(bind(r.id).facts.verification.bindingStatus).toBe('non_git');
+    expect(closes()).toBe(false);
+    expect(replay().currentCodes).toEqual([]);
+    git('init', '-b', 'non-git');
+    expect(bind(r.id).facts.verification).toMatchObject({ bindingStatus: 'stale', staleReason: 'fingerprint_unsupported' });
+    expect(replay().currentCodes).toEqual(['STALE_COMMAND_RECEIPT']);
+    expect(read('audit').integrity).toBe('complete');
+  });
+});
+
+describe('command execution and privacy', () => {
+  it('rejects invalid invocation, missing executables, permissions errors, and combined stream overflow', () => {
+    const denied = join(root, 'nonexec');
+    fs.writeFileSync(denied, 'no');
+    for (const invalid of [[], ['--'], ['--', ''], ['extra', '--', 'x'], ['--timeout-ms', '0', '--', 'x']]) {
+      expect(() => execArgv(invalid)).toThrow();
+    }
+    expect(() => execArgv(['--', join(root, 'missing')])).toThrow('ENOENT');
+    expect(() => execArgv(['--', denied])).toThrow('EACCES');
+    expect(() => verify('for (const s of [process.stdout, process.stderr]) s.write(Buffer.alloc(9*1024*1024))'))
+      .toThrow('16 MiB');
+    expect(fs.readdirSync(join(home, 'receipts'))).toEqual([]);
+  });
+
+  it.each(['exit', 'signal', 'timeout'])('records honest %s failures, then separates repaired history', kind => {
+    initRepo();
+    read('card update --goal demo');
+    const r = kind === 'timeout' ? execArgv(['--timeout-ms', '250', '--', process.execPath, '-e',
+      'process.on("SIGTERM",()=>{});setInterval(()=>{},1000)']) :
+      verify(kind === 'exit' ? 'process.exit(7)' : 'process.kill(process.pid,"SIGTERM")');
+    expect(r).toMatchObject({ passed: false, timedOut: kind === 'timeout', exitCode: kind === 'exit' ? 7 : null,
+      signal: kind === 'exit' ? null : kind === 'signal' ? 'SIGTERM' : 'SIGKILL' });
+    for (const status of ['ready_for_review', 'done']) {
+      expect(bind(r.id, status).integrity).toBe('complete');
+      expect(replay().currentCodes).toEqual(['FAILED_COMMAND_RECEIPT']);
+      expect(closes()).toBe(false);
+    }
+    expect(run('card show')).toContain('timedOut=' + r.timedOut);
+    expect(run('trace --task main')).toContain('signal=' + r.signal);
+    expect(mount(run('render')).root.text).toContain('exit=' + r.exitCode);
+    expect(run('audit')).toContain('FAILED_COMMAND_RECEIPT · current=1');
+    read('card update --status in_progress');
+    bind(verify().id);
+    expect(closes()).toBe(true);
+    expect(run('audit')).toContain('FAILED_COMMAND_RECEIPT · current=0 · historical=1');
+  }, 20000);
+
+  const tree = `
+    const c = require('node:child_process').spawn(process.execPath,
+      ['-e', 'process.on("SIGTERM",()=>{});setTimeout(()=>{},10000)'], {stdio:'inherit'});
+    require('node:fs').writeFileSync(process.argv[1], JSON.stringify([process.pid,c.pid]));
+    process.on('SIGTERM',()=>{});
+    setTimeout(()=>{},10000);`;
+  it.each(['timeout', 'parent', 'group'])('reaps a resistant command and grandchild on %s', async route => {
+    const marker = join(root, 'children');
+    const p = spawn(process.execPath, [cli, 'verify', 'run', '--timeout-ms', route === 'timeout' ? '1000' : '6000',
+      '--json', '--', process.execPath, '-e', tree, marker], { cwd, detached: true });
+    let output = '';
+    p.stdout.on('data', chunk => output += chunk);
+    const closed = new Promise(resolve => p.on('close', resolve));
+    await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true), { timeout: 3000 });
+    const pids: number[] = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    if (route !== 'timeout') process.kill(route === 'group' ? -p.pid! : p.pid!, 'SIGTERM');
+    await closed;
+    if (route === 'timeout') expect(JSON.parse(output)).toMatchObject({ timedOut: true, passed: false });
+    else expect(fs.readdirSync(join(home, 'receipts'))).toEqual([]);
+    await vi.waitFor(() => {
+      for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    }, { timeout: 3000 });
+  }, 12000);
+
+  it('redacts echoed arguments and streams, escapes labels and rejects event free text', () => {
+    const secret = 'synthetic-private-arg';
+    const hostile = '</script><img src=x onerror=alert(1)>';
+    const r = execArgv(['--label', hostile, '--', process.execPath, '-e',
+      'console.log(process.argv[1]); console.error("synthetic-private-err")', secret]);
+    bind(r.id);
+    const html = run('render');
+    expect(html).not.toContain(hostile);
+    expect(Buffer.byteLength(html)).toBeLessThan(512 * 1024);
+    expect(mount(html).root.text).toContain(hostile);
+    for (const body of [html, fs.readFileSync(receiptFile(r.id), 'utf8'), JSON.stringify(r),
+      ...fs.readdirSync(home, { recursive: true }).map(f => join(home, String(f)))
+        .filter(f => fs.statSync(f).isFile()).map(f => fs.readFileSync(f, 'utf8'))]) {
+      expect(body).not.toMatch(/synthetic-private|console\.log/);
+    }
+    const log = join(home, 'events.jsonl'), raw = fs.readFileSync(log, 'utf8');
+    expect(raw).not.toMatch(/commandSummary|onerror|executable|verdict/);
+    const event = JSON.parse(raw);
+    for (const patch of [{ command: 'extra' }, { verificationStatus: 'private' }, { verificationPassed: null }]) {
+      fs.writeFileSync(log, JSON.stringify({ ...event, data: { ...event.data, ...patch } }) + '\n');
+      expect(read('audit')).toMatchObject({ integrity: 'incomplete', warnings: ['Invalid events.jsonl line 1'] });
+    }
+  });
+});
+
+describe('review verdicts', () => {
+  it.each(['PASS', ' approved ', 'NEEDS REVISION', 'NOT APPROVED', 'FAIL', 'private-review'])(
+    'distinguishes integrity and acceptance for %s, including legacy events', verdict => {
+      const pass = verdict === 'PASS' || verdict === ' approved ';
+      const bytes = JSON.stringify({ verdict });
+      fs.writeFileSync(join(cwd, 'manifest.json'), JSON.stringify({ runId: 'rev', mode: 'spec',
+        artifactHashes: { 'verdict.json': createHash('sha256').update(bytes).digest('hex') } }));
+      fs.writeFileSync(join(cwd, 'verdict.json'), bytes);
+      read('handoff set --goal demo --boundary demo --done req');
+      for (const status of ['ready_for_review', 'done']) {
+        const card = read('card update --review-run . --how-to-verify check', {
+          status, criteriaChecks: [{ criterion: 'req', status: 'met' }],
+        });
+        expect(card.facts.verification).toMatchObject({ status: 'verified_receipt', verdictHashVerified: true });
+        expect(replay().currentCodes).toEqual(pass ? [] : ['FAILED_REVIEW_VERDICT']);
+      }
+      expect(closes()).toBe(pass);
+      if (!pass) {
+        expect(mount(run('render')).root.text).toContain('FAILED_REVIEW_VERDICT');
+        expect(run('card show')).toContain('failed');
+      }
+      const file = join(home, 'events.jsonl'), raw = fs.readFileSync(file, 'utf8');
+      expect(raw).not.toContain(verdict);
+      const legacy = raw.replace(/"verificationPassed":(true|false)/g, '"verificationPassed":null');
+      fs.writeFileSync(file, legacy);
+      expect(closes()).toBe(false);
+      expect(replay()).toMatchObject({ integrity: 'complete', historicalCodes: [],
+        currentCodes: pass ? [] : ['FAILED_REVIEW_VERDICT'] });
+      fs.writeFileSync(file, raw);
+      fs.writeFileSync(join(cwd, 'verdict.json'), '{}');
+      read('card update --review-run .');
+      expect(replay().currentCodes).toEqual(['INTEGRITY_MISMATCH']);
+      if (!pass) expect(run('audit')).toContain('FAILED_REVIEW_VERDICT · current=0 · historical=1');
+    }, 10000);
+});
+
+it('fails closed for oversized tracked diffs without imposing that cap on ordinary updates', () => {
+  initRepo();
+  fs.writeFileSync(join(cwd, 'tracked'), Buffer.alloc(33 * 1024 * 1024, 97));
+  const r = verify();
+  expect(r).toMatchObject({ fingerprintComplete: false, workspaceSha256: null });
+  expect(bind(r.id).facts.verification.staleReason).toBe('fingerprint_unsupported');
+  expect(read('card update').integrity).toBe('complete');
+}, 20000);
+
+it('keeps stale history after a fresh rerun and hashes symlink targets without following them', () => {
+  initRepo();
+  const link = join(cwd, 'link');
+  fs.symlinkSync('absent', link);
+  const r = verify();
+  fs.unlinkSync(link);
+  fs.symlinkSync('another', link);
+  expect(bind(r.id, 'ready_for_review').facts.verification.bindingStatus).toBe('stale');
+  bind(verify().id);
+  expect(replay()).toMatchObject({ currentCodes: [], historicalCodes: ['STALE_COMMAND_RECEIPT'] });
+  expect(closes()).toBe(true);
+  expect(run('audit')).toContain('STALE_COMMAND_RECEIPT · current=0 · historical=1');
+}, 10000);
+
+it('documents the receipt flow, delimiter and findings across CLI help and workflow docs', () => {
+  const help = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
+  expect(help.status).toBe(0);
+  const docs = ['README.md', 'DESIGN.md', 'skills/attention-kit/SKILL.md'].map(file =>
+    fs.readFileSync(join(import.meta.dirname, '..', file), 'utf8'));
+  for (const body of [help.stdout, ...docs]) {
+    expect(body).toMatch(/verify run .* -- /);
+    for (const term of ['--command-receipt', 'FAILED_COMMAND_RECEIPT', 'STALE_COMMAND_RECEIPT', 'FAILED_REVIEW_VERDICT']) {
+      expect(body).toContain(term);
+    }
+  }
 });

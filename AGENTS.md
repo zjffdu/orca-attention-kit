@@ -1,6 +1,7 @@
 # Working on orca-attention-kit
 
 This standalone pilot pairs an Orca Chat workflow with a local TypeScript CLI.
+See [DESIGN.md](DESIGN.md) for the first principles, invariants and known pilot limits.
 Keep the CLI free of runtime dependencies. Node runs the ESM source directly,
 so use explicit `.ts` imports and type-only imports for types.
 

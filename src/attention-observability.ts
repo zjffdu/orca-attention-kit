@@ -9,8 +9,7 @@ type Task = Scope & {
   events: AttentionEvent[]; metric: Metric | null;
 };
 
-// Build the identity index before filtering. Narrowing the view must never resolve an ambiguous legacy row.
-export function readTasks(home: string, warnings: string[], filter: Input, cwdKey: string): Task[] {
+export function indexTasks(handoffs: Handoff[], cards: Card[], decisions: Decision[], stream: AttentionEvent[]) {
   const tasks = new Map<string, Task>();
   function get(scope: Scope, repoName: string) {
     const key = taskKey(scope);
@@ -22,10 +21,17 @@ export function readTasks(home: string, warnings: string[], filter: Input, cwdKe
     }
     return task;
   }
-  for (const h of scan(home, 'handoffs', warnings)) get(h, h.repoName).handoff = h;
-  for (const c of scan(home, 'cards', warnings)) get(c, c.facts.repoName).card = c;
-  for (const d of scan(home, 'decisions', warnings)) get(d, d.repoName).decisions.push(d);
-  for (const e of events(home, warnings)) get(e, e.repoName).events.push(e);
+  for (const h of handoffs) get(h, h.repoName).handoff = h;
+  for (const c of cards) get(c, c.facts.repoName).card = c;
+  for (const d of decisions) get(d, d.repoName).decisions.push(d);
+  for (const e of stream) get(e, e.repoName).events.push(e);
+  return { tasks, get };
+}
+
+// Build the identity index before filtering. Narrowing the view must never resolve an ambiguous legacy row.
+export function readTasks(home: string, warnings: string[], filter: Input, cwdKey: string): Task[] {
+  const { tasks, get } = indexTasks(scan(home, 'handoffs', warnings), scan(home, 'cards', warnings),
+    scan(home, 'decisions', warnings), events(home, warnings));
   const rows = metricRows(home, warnings);
   function metricTask(row: Metric) {
     return row.worktreeKey ? get({ worktreeKey: row.worktreeKey, taskId: row.taskId }, row.repoName) : undefined;
@@ -59,7 +65,7 @@ export function readTasks(home: string, warnings: string[], filter: Input, cwdKe
   return selected;
 }
 
-function coverageOf(task: Task) {
+export function coverageOf(task: Task) {
   const coverageNotes: string[] = [];
   if (!task.events.length) return { coverage: 'snapshot_only' as const, coverageNotes: ['No recorded events'] };
   const adds = new Set<string>();
@@ -103,6 +109,9 @@ const rules = {
   INTEGRITY_MISMATCH: [3, 'critical', 'Review receipt hash mismatch', 'Recheck the manifest and verdict bytes.'],
   EMPTY_BOUNDARY: [1, 'warn', 'Delivery without boundaries', 'State at least one scope boundary.'],
   UNVERIFIED_DONE: [3, 'warn', 'Review or completion without a receipt', 'Bind a disk receipt on handback.'],
+  FAILED_COMMAND_RECEIPT: [3, 'warn', 'Verification command failed', 'Fix the failure and attach a passing command receipt.'],
+  STALE_COMMAND_RECEIPT: [3, 'warn', 'Command evidence was stale at binding', 'Check workspace support and rerun verify run.'],
+  FAILED_REVIEW_VERDICT: [3, 'warn', 'Review did not pass', 'Address the review and attach a passing verdict.'],
   FAILED_E2E_GATES: [3, 'warn', 'E2E hard gates failed', 'Fix failing hard gates and attach a passing report.'],
   UNCHECKED_DONE_WHEN: [3, 'warn', 'Missing acceptance checks', 'Match each doneWhen criterion explicitly.'],
   UNMET_DONE_WHEN: [3, 'warn', 'Unmet or unverified acceptance checks', 'Verify and satisfy each required doneWhen criterion.'],
@@ -119,6 +128,9 @@ function cardCodes(d: CardData) {
   if (d.status === 'ready_for_review' || d.status === 'done') {
     if (d.verificationKind === 'none') codes.push('UNVERIFIED_DONE');
     if (d.verificationKind === 'e2e_report' && d.verificationPassed === false) codes.push('FAILED_E2E_GATES');
+    if (d.verificationKind === 'command_receipt' && !d.verificationPassed) codes.push('FAILED_COMMAND_RECEIPT');
+    if (d.verificationStatus === 'stale') codes.push('STALE_COMMAND_RECEIPT');
+    if (d.verificationKind === 'course_reviewer' && d.verificationPassed === false) codes.push('FAILED_REVIEW_VERDICT');
     if (d.criteriaUnmatchedCount) codes.push('UNCHECKED_DONE_WHEN');
     if (d.criteriaUnmetCount) codes.push('UNMET_DONE_WHEN');
     if (!d.hasHowToVerify) codes.push('MISSING_VERIFY_HINT');
@@ -126,8 +138,9 @@ function cardCodes(d: CardData) {
   return codes;
 }
 function verified(d: CardData) {
-  const receiptOk = d.verificationStatus === 'verified_receipt' ||
-    (d.verificationKind === 'e2e_report' && d.verificationPassed === true);
+  const receiptOk = d.verificationPassed === true && (d.verificationKind === 'e2e_report' ||
+    (d.verificationKind === 'course_reviewer' && d.verificationStatus === 'verified_receipt') ||
+    (d.verificationKind === 'command_receipt' && d.verificationStatus === 'matched'));
   return receiptOk && !d.criteriaUnmatchedCount && !d.criteriaUnmetCount;
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { attention } from './attention.ts';
 
-const usage = `orca-attention <status|trace|audit|render|handoff|card|inbox|metric> ... [--cwd <dir>] [--json]
+const usage = `orca-attention <status|trace|audit|render|verify|handoff|card|inbox|metric> ... [--cwd <dir>] [--json]
 
 Commands:
   status [--repo <name>] [--all] [--wip-limit <n>] [--cwd <dir>] [--no-orca] [--json]
@@ -9,8 +9,12 @@ Commands:
   audit [--task <id>] [--repo <name>] [--worktree-key <hex16>]
   render [--task <id>] [--repo <name>] [--worktree-key <hex16>] [--all] [--wip-limit <n>]
          [--out <path>] [--title <text>] [--cwd <dir>] [--no-orca] [--json]
+  verify run [--cwd <dir>] [--timeout-ms <ms>] [--label <text>] [--no-orca] [--json] -- <cmd> [args...]
   handoff set|show [--stdin] [--task <id>] [--mode delivery|exploration] [--goal <text>] ...
-  card update|show [--stdin] [--task <id>] [--status <state>] [--how-to-verify <text>] [--e2e-report <path>|--review-run <dir>] ...
+  card update|show [--stdin] [--task <id>] [--status <state>] [--how-to-verify <text>] [--e2e-report <path>|--review-run <dir>|--command-receipt <id>] ...
+    Rebind at most one receipt per update. A command must pass and match the Git workspace.
+    Reviews require an intact hash and PASS, PASSED, APPROVE, APPROVED, ACCEPT, ACCEPTED or READY.
+    Audit codes include FAILED_COMMAND_RECEIPT, STALE_COMMAND_RECEIPT and FAILED_REVIEW_VERDICT.
   inbox add|list|show|decide ...
   metric log|summary ...`;
 

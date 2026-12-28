@@ -1,8 +1,9 @@
 import fs from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir, hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { pathKey, type Facts, type Workspace } from './attention-facts.ts';
+import { commandBinding, isPassingReviewVerdict, pathKey, type CommandReceipt, type Facts,
+  type PersistedWorkspace, type Workspace } from './attention-facts.ts';
 
 export type Input = Record<string, unknown>;
 export function check(valid: unknown, reason: string): asserts valid {
@@ -106,9 +107,9 @@ export function metricFields(data: Input) {
 export type Metric = ReturnType<typeof metricFields>;
 type Scoped = { schemaVersion: 1; worktreeKey: string; taskId: string; orcaSessionId: string | null };
 type Revision = Scoped & { revision: number };
-export type Handoff = Revision & Workspace & ReturnType<typeof handoffFields> & { updatedAt: string };
+export type Handoff = Revision & PersistedWorkspace & ReturnType<typeof handoffFields> & { updatedAt: string };
 export type Card = Revision & { facts: Facts; narrative: ReturnType<typeof narrative>; mode: Handoff['mode'] };
-export type Decision = Scoped & Workspace & ReturnType<typeof decisionFields> & {
+export type Decision = Scoped & PersistedWorkspace & ReturnType<typeof decisionFields> & {
   id: string; createdAt: string; status: 'open' | 'resolved' | 'dismissed' | 'superseded';
   resolution?: { chosenOption: string | null; note?: string; resolvedAt: string;
     promotionProposal: 'none' | 'rule' | 'skill' | 'eval' | 'policy' };
@@ -121,7 +122,7 @@ const code = (e: unknown) => (e as NodeJS.ErrnoException)?.code;
 export function storeHome() {
   const home = resolve(process.env.ATTENTION_HOME || join(process.env.XDG_STATE_HOME ||
     join(homedir(), '.local/state'), 'orca-attention'));
-  for (const dir of ['', 'handoffs', 'cards', 'decisions', '.locks']) {
+  for (const dir of ['', 'handoffs', 'cards', 'decisions', 'receipts', '.locks']) {
     const path = join(home, dir);
     fs.mkdirSync(path, { mode: 0o700, recursive: true });
     check(fs.lstatSync(path).isDirectory(), 'Unsafe attention directory');
@@ -213,7 +214,19 @@ function entity<K extends Folder>(home: string, folder: K, key: string): Entitie
       check(Array.isArray(location.openDecisionIds), 'Invalid decisions');
       location.openDecisionIds.forEach(decisionId);
       const receipt = location.verification;
-      choice(receipt.kind, 'verification', ['none', 'e2e_report', 'course_reviewer']);
+      choice(receipt.kind, 'verification', ['none', 'e2e_report', 'course_reviewer', 'command_receipt']);
+      if (receipt.kind === 'command_receipt') {
+        const { receiptId, receiptBranch, capturedIsGit, capturedWorkspaceSha256, bindingStatus, staleReason, status, ...fields } = receipt;
+        const command = { ...fields, id: receiptId, branch: receiptBranch, schemaVersion: 1,
+          worktreePath: location.worktreePath, worktreeKey: item.worktreeKey, repoName: location.repoName };
+        validateCommand(command);
+        check(status === 'verified_receipt' && typeof capturedIsGit === 'boolean' &&
+          (capturedWorkspaceSha256 === null || (capturedIsGit && isDigest(capturedWorkspaceSha256))) &&
+          (capturedIsGit || (location.headSha === null && !location.dirtyFiles)), 'Invalid capture');
+        const binding = commandBinding(command, capturedIsGit, { headSha: location.headSha,
+          dirtyFiles: location.dirtyFiles, workspaceSha256: capturedWorkspaceSha256 });
+        check(binding.bindingStatus === bindingStatus && binding.staleReason === staleReason, 'Invalid command binding');
+      }
       if (receipt.kind === 'none') check(receipt.status === 'unknown', 'Invalid unbound verification');
       if (receipt.kind === 'e2e_report') {
         check(receipt.bindingNote === 'artifact_hash_only_no_git_sha' && typeof receipt.passedAllHardGates === 'boolean' &&
@@ -253,8 +266,10 @@ export function cardEvent(card: Card, handoff?: Handoff) {
   const criteria = reconcileCriteria(handoff, card);
   return { event: 'card.update', data: { revision, mode, status: narrative.status, headSha: facts.headSha,
     dirtyFiles: facts.dirtyFiles, openDecisionCount: facts.openDecisionIds.length, verificationKind: v.kind,
-    verificationStatus: v.kind === 'e2e_report' ? 'artifact_hash_only' : v.status,
-    verificationPassed: v.kind === 'e2e_report' ? v.passedAllHardGates : null,
+    verificationStatus: v.kind === 'e2e_report' ? 'artifact_hash_only' :
+      v.kind === 'command_receipt' ? v.bindingStatus : v.status,
+    verificationPassed: v.kind === 'e2e_report' ? v.passedAllHardGates : v.kind === 'command_receipt' ? v.passed :
+      v.kind === 'course_reviewer' && v.verdictHashVerified ? isPassingReviewVerdict(v.verdict) : null,
     claimedChecksCount: narrative.claimedChecks.length, criteriaCheckedCount: narrative.criteriaChecks.length,
     criteriaUnmatchedCount: criteria.unmatchedCount, criteriaUnmetCount: criteria.unmetCount,
     doneWhenCount: handoff?.doneWhen.length ?? 0,
@@ -432,13 +447,15 @@ function eventPayload(name: unknown, d: Input) {
         escalateWhenCount: count(d.escalateWhenCount, 5), doneWhenCount: count(d.doneWhenCount, 5),
         budgetLoad: amount(d.budgetLoad, 'load'), budgetLimit: amount(d.budgetLimit, 'limit'), overBudget: flag(d.overBudget) } } as const;
     case 'card.update': {
-      const verificationKind = choice(d.verificationKind, 'kind', ['none', 'course_reviewer', 'e2e_report']);
+      const verificationKind = choice(d.verificationKind, 'kind', ['none', 'course_reviewer', 'e2e_report', 'command_receipt']);
       const verificationStatus = choice(d.verificationStatus, 'verificationStatus',
-        ['unknown', 'artifact_hash_only', 'verified_receipt', 'integrity_mismatch']);
+        ['unknown', 'artifact_hash_only', 'verified_receipt', 'integrity_mismatch', 'matched', 'stale', 'non_git']);
       const verificationPassed = d.verificationPassed === null ? null : flag(d.verificationPassed);
       check(verificationKind === 'e2e_report' ? verificationStatus === 'artifact_hash_only' && verificationPassed !== null :
-        verificationPassed === null && (verificationKind === 'none' ? verificationStatus === 'unknown' :
-          verificationStatus === 'verified_receipt' || verificationStatus === 'integrity_mismatch'), 'Invalid verification');
+        verificationKind === 'command_receipt' ? ['matched', 'stale', 'non_git'].includes(verificationStatus) && verificationPassed !== null :
+        verificationKind === 'none' ? verificationStatus === 'unknown' && verificationPassed === null :
+        verificationStatus === 'verified_receipt' || (verificationStatus === 'integrity_mismatch' && verificationPassed === null),
+      'Invalid verification');
       const doneWhenCount = count(d.doneWhenCount, 5);
       const criteriaCheckedCount = count(d.criteriaCheckedCount, 5);
       const criteriaUnmatchedCount = count(d.criteriaUnmatchedCount, doneWhenCount);
@@ -527,4 +544,77 @@ export function events(home: string, warnings: string[]) {
     catch { warnings.push('Invalid events.jsonl line ' + (i + 1)); }
   });
   return records;
+}
+
+const receiptId = (value: unknown) => id(value, /^rcpt-[0-9]{8}-[a-f0-9]{8}$/, 'receiptId');
+const isDigest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const commandKeys: (keyof CommandReceipt)[] = [
+  'schemaVersion', 'id', 'kind', 'worktreePath', 'worktreeKey', 'repoName', 'branch', 'cwd', 'executable', 'argCount',
+  'commandSha256', 'commandSummary', 'startedAt', 'finishedAt', 'durationMs', 'exitCode', 'signal', 'timedOut', 'passed',
+  'stdoutBytes', 'stderrBytes', 'outputSha256', 'isGit', 'headSha', 'dirtyFiles', 'workspaceSha256', 'fingerprintComplete',
+  'mutatedDuringRun',
+];
+function commandReceiptDigest(body: Omit<CommandReceipt, 'receiptSha256'>) {
+  return createHash('sha256').update(JSON.stringify(body, commandKeys)).digest('hex');
+}
+function validateCommand(r: CommandReceipt) {
+  receiptId(r.id);
+  check(r.kind === 'command_receipt' && r.schemaVersion === 1 && Object.keys(r).length === commandKeys.length + 1 &&
+    isAbsolute(r.worktreePath) && pathKey(r.worktreePath) === r.worktreeKey && isAbsolute(r.cwd) &&
+    r.repoName === text(r.repoName, 'repoName', 255) && r.branch === text(r.branch, 'branch', 4096) &&
+    r.executable === text(r.executable, 'executable', 80) && r.commandSummary === text(r.commandSummary, 'commandSummary') &&
+    isDigest(r.commandSha256) && isDigest(r.outputSha256) && isDigest(r.receiptSha256) &&
+    r.receiptSha256 === commandReceiptDigest(r), 'Invalid command receipt');
+  for (const time of [r.startedAt, r.finishedAt]) check(new Date(time).toISOString() === time, 'Invalid command time');
+  count(r.durationMs);
+  count(r.argCount);
+  count(r.dirtyFiles);
+  check(count(r.stdoutBytes) + count(r.stderrBytes) <= 16 * 1024 * 1024, 'Invalid output size');
+  check((r.exitCode === null || Number.isSafeInteger(r.exitCode) && r.exitCode >= 0) &&
+    (r.signal === null || typeof r.signal === 'string' && /^SIG[A-Z0-9]+$/.test(r.signal)) &&
+    (r.exitCode === null) !== (r.signal === null) && typeof r.timedOut === 'boolean' &&
+    r.passed === (!r.timedOut && r.exitCode === 0 && r.signal === null), 'Invalid command result');
+  check(typeof r.isGit === 'boolean' && (r.headSha === null || typeof r.headSha === 'string' &&
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(r.headSha)) && (r.workspaceSha256 === null || isDigest(r.workspaceSha256)) &&
+    r.fingerprintComplete === (r.workspaceSha256 !== null) && typeof r.mutatedDuringRun === 'boolean' &&
+    (!r.mutatedDuringRun || r.fingerprintComplete) && (r.isGit || (!r.fingerprintComplete && !r.headSha && !r.dirtyFiles)),
+  'Invalid command workspace');
+}
+
+export function saveCommandReceipt(home: string, payload: Omit<CommandReceipt, 'id' | 'receiptSha256'>) {
+  const dir = join(home, 'receipts');
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const id = 'rcpt-' + payload.finishedAt.slice(0, 10).replaceAll('-', '') + '-' + random();
+    const body = { ...payload, id };
+    const record = { ...body, receiptSha256: commandReceiptDigest(body) };
+    validateCommand(record);
+    const temp = join(dir, '.' + id + '.tmp.' + process.pid + '.' + random());
+    const fd = fs.openSync(temp, 'wx', 0o600);
+    try {
+      try {
+        fs.writeFileSync(fd, JSON.stringify(record) + '\n');
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      fs.linkSync(temp, join(dir, id + '.json'));
+      return record;
+    } catch (error) {
+      if (code(error) !== 'EEXIST') throw error;
+    } finally { fs.unlinkSync(temp); }
+  }
+  throw new Error('Could not allocate a unique receipt ID');
+}
+
+export function loadCommandReceipt(home: string, rawId: string): CommandReceipt {
+  const id = receiptId(rawId);
+  const fd = fs.openSync(join(home, 'receipts', id + '.json'),
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const st = fs.fstatSync(fd);
+    check(st.isFile() && st.nlink === 1 && !(st.mode & 0o077) && st.size <= 65536, 'Unsafe command receipt');
+    let record: CommandReceipt;
+    try { record = JSON.parse(fs.readFileSync(fd, 'utf8')); } catch { throw new Error('Malformed command receipt'); }
+    check(record?.id === id, 'Command receipt ID mismatch');
+    validateCommand(record);
+    return record;
+  } finally { fs.closeSync(fd); }
 }

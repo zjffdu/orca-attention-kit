@@ -72,8 +72,11 @@ Match each `handoff.doneWhen` string exactly in `criteriaChecks` (stdin only, up
 Give one reproducible `howToVerify` step (≤140 characters, also `--how-to-verify`). Both fields persist when omitted. Refresh stale claims or clear with `criteriaChecks: []` and `howToVerify: ""`.
 Use `claimedChecks` for other unverified claims (up to three, 120 characters each). Claims and receipts reset on each update. Bind at most one disk receipt. Unbound verification is `unknown`.
 
+- For generic checks, run `node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts verify run --cwd "$(pwd)" --timeout-ms 300000 --label "Tests" --json -- pnpm test`. Put all kit flags before `--`. Run only an authorized command in the intended package. The child inherits the environment and can modify files. Keep secrets out of labels and executable names. Raw arguments and output stay out of storage.
+- Inspect `passed`, `exitCode`, `signal` and `timedOut`. A failed command can still return an ID. Launch errors and output above 16 MiB produce no receipt. Supply `--command-receipt <id>` or `commandReceipt` in stdin on each relevant update, including `done`. Never mix receipt kinds. Verify required criteria separately.
+- Only a passing command with `bindingStatus: matched` qualifies. Clean or dirty worktrees must match at the start, end and bind samples. Report `FAILED_COMMAND_RECEIPT` and `STALE_COMMAND_RECEIPT` independently. Check the stale reason before rerunning. Unsupported fingerprints and transitions into or out of Git are stale. A `non_git` binding cannot establish a verified close.
 - `--e2e-report <path>` records the artifact hash and hard-gate result. The report has no Git SHA.
-- `--review-run <dir>` compares raw `verdict.json` bytes with the hash in `manifest.json`. A verified receipt may contain a negative verdict. Surface `integrity_mismatch` immediately.
+- `--review-run <dir>` compares raw `verdict.json` bytes with the hash in `manifest.json`. Only exact PASS, PASSED, APPROVE, APPROVED, ACCEPT, ACCEPTED and READY pass after trimming and ignoring case. Surface `FAILED_REVIEW_VERDICT` for other hash-verified verdicts on handback, and `integrity_mismatch` immediately for mismatched bytes. Legacy events without a pass result provide no positive evidence.
 - On `ready_for_review` or `done`, `audit` and `trace` flag unmet (`partial`/`unverified`) required `doneWhen` criteria (`UNMET_DONE_WHEN`) and failed E2E hard gates (`FAILED_E2E_GATES`) separately from missing criteria (`UNCHECKED_DONE_WHEN`), missing receipts (`UNVERIFIED_DONE`) and hash mismatches (`INTEGRITY_MISMATCH`).
 
 Hand back four parts in order: conclusion with `[Agent Summary]`, self-reported criteria against `doneWhen`, live Git/receipt/risks with `howToVerify`, then next action with open decisions. Fold a P0 into that one question.
@@ -82,7 +85,7 @@ Show `[STALE_HEAD]` for a changed HEAD, `[PATH_MISSING]` for a missing path and 
 For `stale_dirty`, compare `facts.dirtyFiles` at capture with `liveGit.dirtyFiles` now.
 
 - Zero at capture → `[DIRTY_SINCE_CARD]`.
-- Same positive count → `[DIRTY_AT_CAPTURE]`. An unchanged count cannot prove files were untouched.
+- Same positive count → use `liveGit.contentDrift` to distinguish `[DIRTY_CONTENT_CHANGED]` and `[DIRTY_CONTENT_UNAVAILABLE]`. Otherwise show `[DIRTY_AT_CAPTURE]`. Counts alone cannot prove freshness. Live drift does not rewrite a past close.
 - Other changes → `[DIRTY_COUNT_CHANGED]`.
 
 ## Batch review, trace and audit
