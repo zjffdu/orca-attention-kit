@@ -15,6 +15,7 @@ Commands:
     Rebind at most one receipt per update. A command must pass and match the Git workspace.
     Reviews require an intact hash and PASS, PASSED, APPROVE, APPROVED, ACCEPT, ACCEPTED or READY.
     Audit codes include FAILED_COMMAND_RECEIPT, STALE_COMMAND_RECEIPT and FAILED_REVIEW_VERDICT.
+    Closing with --status done also reports rsiSuggested and rsiReasons when friction occurred.
   inbox add|list|show|decide ...
   metric log|summary ...`;
 

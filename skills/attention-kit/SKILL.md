@@ -80,6 +80,7 @@ Use `claimedChecks` for other unverified claims (up to three, 120 characters eac
 - `--e2e-report <path>` records the artifact hash and hard-gate result. The report has no Git SHA.
 - `--review-run <dir>` compares raw `verdict.json` bytes with the hash in `manifest.json`. Only exact PASS, PASSED, APPROVE, APPROVED, ACCEPT, ACCEPTED and READY pass after trimming and ignoring case. Surface `FAILED_REVIEW_VERDICT` for other hash-verified verdicts on handback, and `integrity_mismatch` immediately for mismatched bytes. Legacy events without a pass result provide no positive evidence.
 - On `ready_for_review` or `done`, `audit` and `trace` flag unmet (`partial`/`unverified`) required `doneWhen` criteria (`UNMET_DONE_WHEN`) and failed E2E hard gates (`FAILED_E2E_GATES`) separately from missing criteria (`UNCHECKED_DONE_WHEN`), missing receipts (`UNVERIFIED_DONE`) and hash mismatches (`INTEGRITY_MISMATCH`).
+- On `--status done`, the CLI also returns deterministic `rsiSuggested` and `rsiReasons` (triggered only by `rework`, `p0_blocking`, or Gate 1/3 anomalies). When `rsiSuggested: true`, offer or run `session-rsi` to distill net-new lessons (defaulting to 0 items and preferring Software 1.0 tests/checks over prose); when `false`, close silently.
 
 Hand back four parts in order: conclusion with `[Agent Summary]`, self-reported criteria against `doneWhen`, live Git/receipt/risks with `howToVerify`, then next action with open decisions. Fold a P0 into that one question.
 On return, refresh with `card show --task <taskId> --json`. Use `liveOpenDecisionIds` and `liveGit.drift` on both card and batch reads.
@@ -138,6 +139,6 @@ Fewer than five tasks in either cohort yields `insufficient_sample`. Require com
 
 Stop using the protocol if the pilot fails. With explicit rollback approval, remove only:
 
-1. `~/.agents/skills/attention-kit` (symlink)
+1. `~/.agents/skills/attention-kit` and `~/.agents/skills/session-rsi` (symlinks)
 2. `/Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit` (standalone repo)
 3. Optional local pilot state directory (`$ATTENTION_HOME` or `~/.local/state/orca-attention`)

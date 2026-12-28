@@ -167,7 +167,7 @@ export function buildTrace(task: Task, nowMs: number) {
   let phase: SpanKind | null = null;
   let previous = -1, lastRevision = 0;
   type ReviewOrigin = 'unverified' | 'other' | null;
-  let review: ReviewOrigin = null, rework: ReviewOrigin = null;
+  let review: ReviewOrigin = null, rework: ReviewOrigin = null, hadRework = false;
   let status: CardData['status'] | undefined;
   let clockSkew = false, totalMs = 0;
   const annotated = task.events.map(e => ({ ...e, anomalyCodes: [] as Code[] }));
@@ -221,7 +221,7 @@ export function buildTrace(task: Task, nowMs: number) {
           phase = d.status === 'ready_for_review' ? 'review_gap' : null;
         } else if (d.status === 'in_progress') {
           if (review === 'unverified') e.anomalyCodes.push('REWORK_AFTER_UNVERIFIED');
-          if (review) rework = review;
+          if (review) { rework = review; hadRework = true; }
           review = null;
           phase = rework ? 'rework' : 'agent_work';
         } else phase = null;
@@ -244,9 +244,16 @@ export function buildTrace(task: Task, nowMs: number) {
     span.widthPct = totalDurationSec ? span.durationSec / totalDurationSec * 100 : 0;
     offset += span.widthPct;
   }
+  const anomalyCodes = [...new Set([...current, ...historical])];
+  const rsiReasons = [
+    ...(hadRework || spans.some(s => s.kind === 'rework') ? ['rework'] : []),
+    ...(task.decisions.some(d => d.severity === 'P0_blocking') ? ['p0_blocking'] : []),
+    ...anomalyCodes.filter(c => c !== 'PROMOTION_BACKLOG' && c !== 'P0_WAIT_STATS' && c !== 'MISSING_VERIFY_HINT'),
+  ];
   return { ...task, ...coverage, events: annotated, spans, clockSkew, totalDurationSec,
     latestStatus: card?.narrative.status ?? status ?? null, eventCount: annotated.length,
-    currentCodes: [...current], historicalCodes: [...historical], anomalyCodes: [...new Set([...current, ...historical])] };
+    currentCodes: [...current], historicalCodes: [...historical], anomalyCodes,
+    rsiSuggested: rsiReasons.length > 0, rsiReasons };
 }
 export type Trace = ReturnType<typeof buildTrace>;
 

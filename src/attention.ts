@@ -263,6 +263,7 @@ export function attention(args: string[], stdin?: string): string {
     for (const span of trace.spans) lines.push([span.start, span.kind, span.durationSec + 's',
       ...(span.clockSkew ? ['clock skew'] : []), ...span.anomalyCodes].join(' · '));
     if (card) lines.push(renderCard(card));
+    if (trace.rsiSuggested) lines.push('[RSI suggested] ' + trace.rsiReasons.join(', '));
     return render({ ...trace, card }, lines.join('\n'));
   }
 
@@ -345,5 +346,17 @@ export function attention(args: string[], stdin?: string): string {
         nextActionForHuman: '', ...old?.narrative, claimedChecks: [], ...data }) };
   }, warnings, cardEvent);
   const [live] = overlay([result], decisions, capturedHandoff ? [capturedHandoff] : [], warnings);
+  if (result.narrative.status === 'done') {
+    const doneTrace = buildTrace({
+      taskId: scope.taskId, worktreeKey, taskKey: key, repoName: result.facts.repoName,
+      handoff: capturedHandoff, card: result,
+      decisions: decisions.filter(d => taskKey(d) === key),
+      events: events(home, []).filter(e => taskKey(e) === key),
+      metric: null,
+    }, Date.now());
+    const { rsiSuggested, rsiReasons } = doneTrace;
+    const textBody = renderCard(live) + (rsiSuggested ? '\n[RSI suggested] ' + rsiReasons.join(', ') : '');
+    return render({ ...live, rsiSuggested, rsiReasons }, textBody);
+  }
   return render(live, renderCard(live));
 }

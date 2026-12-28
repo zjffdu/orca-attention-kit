@@ -6,7 +6,7 @@
 
 See [`DESIGN.md`](DESIGN.md) for the kit's first principles, invariants and known pilot trade-offs.
 
-- **~80% Skill protocol** ([`skills/attention-kit/SKILL.md`](skills/attention-kit/SKILL.md)): teaches Orca Chat agents (Gemini, Codex, Claude) how to set pre-run `Handoff` boundaries, triage interruptions (`P0_blocking` / `P1_batch` / `P2_fyi`), write bounded `Recovery Card` summaries, handle natural-language batch approvals, and relay decisions via `orca agent send` only when explicitly asked.
+- **~80% Skill protocol** ([`skills/attention-kit/SKILL.md`](skills/attention-kit/SKILL.md) + [`skills/session-rsi/SKILL.md`](skills/session-rsi/SKILL.md)): teaches Orca Chat agents (Gemini, Codex, Claude) how to set pre-run `Handoff` boundaries, triage interruptions (`P0_blocking` / `P1_batch` / `P2_fyi`), write bounded `Recovery Card` summaries, handle natural-language batch approvals, relay decisions via `orca agent send` only when explicitly asked, and run evidence-gated end-of-session RSI distillation when `done` flags friction.
 - **~20% deterministic CLI** (`src/cli.ts`): agent-called local tool providing cross-worktree shared state (`$ATTENTION_HOME` or `~/.local/state/orca-attention`, mode `0700`, zero git pollution), live `git` drift checks, optional disk-receipt SHA verification, `(worktreeKey, taskId)` ownership & `revision` CAS, PID-checked locks, and 1-week matched before/after pilot summaries.
 
 ## Usage (Agent-Called Backend)
@@ -48,7 +48,8 @@ node src/cli.ts audit --json
 node src/cli.ts render --out "$HOME/attention-review.html" --json
 ```
 
-- `trace` lists task keys or replays one timeline. Use `--repo` and `--worktree-key` to narrow the scope. A `snapshot_only` task has no event history. A `partial` trace has detectable gaps.
+- `trace` lists task keys or replays one timeline (including `rsiSuggested` and `rsiReasons`). Use `--repo` and `--worktree-key` to narrow the scope. A `snapshot_only` task has no event history. A `partial` trace has detectable gaps.
+- Closing a task with `card update --status done` also returns `rsiSuggested` and `rsiReasons` when the task experienced `rework`, a `P0_blocking` decision, or Gate 1/3 anomalies—acting as a deterministic trigger for `session-rsi` while staying silent on smooth runs.
 - `audit` separates current and historical findings, including missing or unmet/unverified `doneWhen` checks, failed E2E hard gates, verification hints and rework. Open P0 ages and resolved wait times are measured separately.
 - `render` produces a self-contained Trace Studio HTML snapshot. Use a fresh filename outside the store or omit `--out` for stdout. Add `--all` for FYIs and closed decisions. Inspect warnings and `truncated`. If the snapshot exceeds the inline limit, narrow it with `--repo` or `--task`. Drafts require explicit approval in Chat.
 
@@ -67,6 +68,6 @@ pnpm test
 If the 1-week pilot does not prove `verdict: "net_savings"` without quality regression:
 
 ```bash
-rm -f ~/.agents/skills/attention-kit
+rm -f ~/.agents/skills/attention-kit ~/.agents/skills/session-rsi
 rm -rf /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit
 ```

@@ -1305,4 +1305,77 @@ it('documents the receipt flow, delimiter and findings across CLI help and workf
       expect(body).toContain(term);
     }
   }
+  for (const body of [help.stdout, docs[0], docs[2]]) expect(body).toContain('rsiSuggested');
+  const rsiSkill = fs.readFileSync(join(import.meta.dirname, '..', 'skills/session-rsi/SKILL.md'), 'utf8');
+  for (const term of ['name: session-rsi', 'R1', 'R2', 'R3', 'R4', 'Software 1.0', 'Software 2.0']) {
+    expect(rsiSkill).toContain(term);
+  }
+});
+
+describe('deterministic RSI trigger signal (O2)', () => {
+  it('stays silent on smooth runs (even with P1_batch promotion or missing verify hint) and omits rsiSuggested before done', () => {
+    initRepo();
+    const r = verify();
+    read('handoff set --task smooth --goal ok --boundary scope --done tests');
+    const p1 = read('inbox add --task smooth', { ...request, severity: 'P1_batch' });
+    read('inbox decide ' + p1.id + ' --choice 1 --promote rule');
+    const ready = read('card update --task smooth --status ready_for_review --command-receipt ' + r.id, {
+      criteriaChecks: [{ criterion: 'tests', status: 'met' }],
+    });
+    expect(ready.rsiSuggested).toBeUndefined();
+    const done = read('card update --task smooth --status done --command-receipt ' + r.id, {
+      criteriaChecks: [{ criterion: 'tests', status: 'met' }],
+    });
+    expect(done).toMatchObject({ rsiSuggested: false, rsiReasons: [] });
+    expect(read('trace --task smooth')).toMatchObject({ rsiSuggested: false, rsiReasons: [] });
+    expect(run('trace --task smooth')).not.toContain('[RSI suggested]');
+  }, 15000);
+
+  it('triggers on rework and historical failures on done and trace text/JSON', () => {
+    initRepo();
+    read('handoff set --task friction --goal fix --boundary scope --done tests');
+    const failed = verify('process.exit(1)');
+    read('card update --task friction --status ready_for_review --how-to-verify rerun --command-receipt ' + failed.id, {
+      criteriaChecks: [{ criterion: 'tests', status: 'met' }],
+    });
+    read('card update --task friction --status in_progress');
+    const passed = verify();
+    const doneText = run('card update --task friction --status done --how-to-verify rerun --command-receipt ' + passed.id, {
+      criteriaChecks: [{ criterion: 'tests', status: 'met' }],
+    });
+    expect(doneText).toContain('[RSI suggested]');
+    expect(doneText).toContain('rework');
+    expect(doneText).toContain('FAILED_COMMAND_RECEIPT');
+    const traced = read('trace --task friction');
+    expect(traced).toMatchObject({ rsiSuggested: true, rsiReasons: ['rework', 'FAILED_COMMAND_RECEIPT'] });
+    expect(run('trace --task friction')).toContain('[RSI suggested] rework, FAILED_COMMAND_RECEIPT');
+  }, 15000);
+
+  it('triggers on P0_blocking decisions even when closed cleanly without rework', () => {
+    initRepo();
+    const r = verify();
+    read('handoff set --task p0task --goal align --boundary scope --done tests');
+    const p0 = read('inbox add --task p0task', { ...request, severity: 'P0_blocking' });
+    read('inbox decide ' + p0.id + ' --choice 1');
+    const done = read('card update --task p0task --status done --how-to-verify rerun --command-receipt ' + r.id, {
+      criteriaChecks: [{ criterion: 'tests', status: 'met' }],
+    });
+    expect(done).toMatchObject({ rsiSuggested: true, rsiReasons: ['p0_blocking'] });
+    expect(read('trace --task p0task')).toMatchObject({ rsiSuggested: true, rsiReasons: ['p0_blocking'] });
+  }, 15000);
+
+  it('triggers on pure rework after a passing review even when closing directly to verified_close', () => {
+    initRepo();
+    const r = verify();
+    read('handoff set --task pure-rework --goal refine --boundary scope --done tests');
+    read('card update --task pure-rework --status ready_for_review --how-to-verify rerun --command-receipt ' + r.id, {
+      criteriaChecks: [{ criterion: 'tests', status: 'met' }],
+    });
+    read('card update --task pure-rework --status in_progress');
+    const done = read('card update --task pure-rework --status done --how-to-verify rerun --command-receipt ' + r.id, {
+      criteriaChecks: [{ criterion: 'tests', status: 'met' }],
+    });
+    expect(done).toMatchObject({ rsiSuggested: true, rsiReasons: ['rework'] });
+    expect(read('trace --task pure-rework')).toMatchObject({ rsiSuggested: true, rsiReasons: ['rework'] });
+  }, 15000);
 });
