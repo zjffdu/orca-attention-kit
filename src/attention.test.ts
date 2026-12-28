@@ -491,6 +491,141 @@ describe('pilot observability', () => {
     expect(finding('P0_WAIT_STATS')).toMatchObject({ severity: 'warn', resolvedCount: 1, resolvedMedianMinutes: 2, openCount: 1 });
     expect(finding('P0_WAIT_STATS').openMaxAgeMinutes).toBeGreaterThanOrEqual(21);
   });
+
+  it('flags unmet required doneWhen checks and failed E2E hard gates separately across lifecycle and extras', () => {
+    const h = read('handoff set --goal ship --boundary scope --done check-a --done check-b');
+    report();
+    const failReport = () => fs.writeFileSync(join(cwd, 'fail.json'), JSON.stringify({
+      appId: 'demo', artifactHash: 'c'.repeat(64), generatedAt: new Date().toISOString(), passedAllHardGates: false,
+    }));
+    failReport();
+
+    // Non-handback states may honestly record partial/unverified criteria and failing E2E diagnostics without acceptance alerts.
+    for (const status of ['in_progress', 'blocked_on_decision', 'paused']) {
+      read('card update --status ' + status + ' --e2e-report fail.json --how-to-verify run-check', {
+        criteriaChecks: [{ criterion: 'check-a', status: 'partial' }, { criterion: 'check-b', status: 'unverified' }],
+      });
+      expect(trace().currentCodes).toEqual([]);
+      expect(trace().historicalCodes).toEqual([]);
+    }
+
+    // Missing required criterion + extra met criterion -> UNCHECKED_DONE_WHEN only (no UNMET_DONE_WHEN, no verified_close).
+    const missing = read('card update --status done --e2e-report pass.json --how-to-verify run-check', {
+      criteriaChecks: [{ criterion: 'check-a', status: 'met' }, { criterion: 'extra-ok', status: 'met' }],
+    });
+    expect(missing).toMatchObject({ unmatchedCount: 1, unmetCount: 0 });
+    expect(trace().currentCodes).toEqual(['UNCHECKED_DONE_WHEN']);
+    expect(trace().spans.some((s: { kind: string }) => s.kind === 'verified_close')).toBe(false);
+
+    // Matched required criterion marked unverified (with passing E2E and howToVerify) -> UNMET_DONE_WHEN only.
+    const unverified = read('card update --status ready_for_review --e2e-report pass.json --how-to-verify run-check', {
+      criteriaChecks: [{ criterion: 'check-a', status: 'met' }, { criterion: 'check-b', status: 'unverified' }],
+    });
+    expect(unverified).toMatchObject({ unmatchedCount: 0, unmetCount: 1 });
+    expect(rows().at(-1).data).toMatchObject({ criteriaUnmatchedCount: 0, criteriaUnmetCount: 1 });
+    expect(trace().currentCodes).toEqual(['UNMET_DONE_WHEN']);
+    expect(finding('UNMET_DONE_WHEN')).toMatchObject({ currentCount: 1, currentTasks: [taskKey(h)], historicalCount: 0 });
+    expect(finding('UNCHECKED_DONE_WHEN')).toMatchObject({ currentCount: 0, historicalCount: 1 });
+    expect(finding('UNVERIFIED_DONE').currentCount).toBe(0);
+    expect(finding('FAILED_E2E_GATES').currentCount).toBe(0);
+
+    // Matched required criterion marked partial on done -> UNMET_DONE_WHEN and never verified_close.
+    read('card update --status done --e2e-report pass.json --how-to-verify run-check', {
+      criteriaChecks: [{ criterion: 'check-a', status: 'partial' }, { criterion: 'check-b', status: 'met' }],
+    });
+    expect(trace().currentCodes).toEqual(['UNMET_DONE_WHEN']);
+    expect(trace().spans.some((s: { kind: string }) => s.kind === 'verified_close')).toBe(false);
+
+    // Failed E2E hard gates with all required criteria met -> FAILED_E2E_GATES only; store stays complete (not integrity_mismatch).
+    read('card update --status ready_for_review --e2e-report fail.json --how-to-verify run-check', {
+      criteriaChecks: [{ criterion: 'check-a', status: 'met' }, { criterion: 'check-b', status: 'met' }],
+    });
+    expect(trace().currentCodes).toEqual(['FAILED_E2E_GATES']);
+    expect(finding('FAILED_E2E_GATES')).toMatchObject({ currentCount: 1, currentTasks: [taskKey(h)], historicalCount: 0 });
+    expect(finding('UNMET_DONE_WHEN')).toMatchObject({ currentCount: 0, historicalCount: 1 });
+    expect(finding('UNVERIFIED_DONE').currentCount).toBe(0);
+    expect(finding('INTEGRITY_MISMATCH').currentCount).toBe(0);
+    expect(read('audit').integrity).toBe('complete');
+
+    // Failed E2E hard gates on done + unmet criterion -> both separately identified, never verified_close.
+    read('card update --status done --e2e-report fail.json --how-to-verify run-check', {
+      criteriaChecks: [{ criterion: 'check-a', status: 'met' }, { criterion: 'check-b', status: 'partial' }],
+    });
+    expect(trace().currentCodes).toEqual(['FAILED_E2E_GATES', 'UNMET_DONE_WHEN']);
+    expect(trace().spans.some((s: { kind: string }) => s.kind === 'verified_close')).toBe(false);
+
+    // Extra partial/unverified criteria do not block pass once all required doneWhen are met and E2E passes.
+    read('card update --status in_progress');
+    const passed = read('card update --status done --e2e-report pass.json --how-to-verify run-check', {
+      criteriaChecks: [
+        { criterion: 'check-a', status: 'met' },
+        { criterion: 'check-b', status: 'met' },
+        { criterion: 'bonus-extra', status: 'partial' },
+        { criterion: 'bonus-unverified', status: 'unverified' },
+      ],
+    });
+    expect(passed).toMatchObject({ unmatchedCount: 0, unmetCount: 0 });
+    expect(trace().currentCodes).toEqual([]);
+    expect(trace().historicalCodes).toEqual(expect.arrayContaining(['UNCHECKED_DONE_WHEN', 'UNMET_DONE_WHEN', 'FAILED_E2E_GATES']));
+    expect(trace().spans.at(-1)).toMatchObject({ kind: 'verified_close' });
+    for (const code of ['UNCHECKED_DONE_WHEN', 'UNMET_DONE_WHEN', 'FAILED_E2E_GATES']) {
+      expect(finding(code)).toMatchObject({ currentCount: 0, historicalCount: 1, historicalTasks: [taskKey(h)] });
+    }
+
+    // Verified course_reviewer receipt with negative verdict stays distinct from integrity_mismatch and FAILED_E2E_GATES.
+    const raw = '{"verdict":"NEEDS REVISION"}\n';
+    fs.writeFileSync(join(cwd, 'manifest.json'), JSON.stringify({
+      runId: 'rev-1', mode: 'spec', artifactHashes: { 'verdict.json': createHash('sha256').update(raw).digest('hex') },
+    }));
+    fs.writeFileSync(join(cwd, 'verdict.json'), raw);
+    read('card update --status ready_for_review --review-run . --how-to-verify run-check', {
+      criteriaChecks: [{ criterion: 'check-a', status: 'met' }, { criterion: 'check-b', status: 'met' }],
+    });
+    expect(trace().currentCodes).toEqual([]);
+    expect(finding('INTEGRITY_MISMATCH').currentCount).toBe(0);
+    expect(finding('FAILED_E2E_GATES').currentCount).toBe(0);
+  });
+
+  it('stays compatible with legacy card.update events lacking criteriaUnmetCount and rejects malformed counts', () => {
+    const h = read('handoff set --goal compat --boundary scope --done req');
+    fs.writeFileSync(join(cwd, 'fail.json'), JSON.stringify({
+      appId: 'demo', artifactHash: 'd'.repeat(64), generatedAt: new Date().toISOString(), passedAllHardGates: false,
+    }));
+    read('card update --status ready_for_review --e2e-report fail.json --how-to-verify run', {
+      criteriaChecks: [{ criterion: 'req', status: 'partial' }],
+    });
+
+    // Simulate a legacy events.jsonl card.update written before criteriaUnmetCount existed.
+    const items = rows();
+    delete items[1].data.criteriaUnmetCount;
+    replace(items);
+
+    const legacyTrace = trace();
+    expect(legacyTrace.integrity).toBe('complete');
+    expect(legacyTrace.warnings).toEqual([]);
+    expect(legacyTrace.coverage).toBe('complete');
+    // Current snapshot still detects both UNMET_DONE_WHEN and FAILED_E2E_GATES; legacy event detects FAILED_E2E_GATES.
+    expect(legacyTrace.currentCodes).toEqual(['FAILED_E2E_GATES', 'UNMET_DONE_WHEN']);
+    expect(legacyTrace.historicalCodes).toEqual([]);
+    expect(finding('UNMET_DONE_WHEN')).toMatchObject({ currentCount: 1, currentTasks: [taskKey(h)], historicalCount: 0 });
+    expect(finding('FAILED_E2E_GATES')).toMatchObject({ currentCount: 1, currentTasks: [taskKey(h)], historicalCount: 0 });
+
+    // After fixing on a new revision, legacy event retains historical FAILED_E2E_GATES with clean parsing.
+    report();
+    read('card update --status done --e2e-report pass.json --how-to-verify run', {
+      criteriaChecks: [{ criterion: 'req', status: 'met' }],
+    });
+    expect(read('audit')).toMatchObject({ integrity: 'complete', warnings: [] });
+    expect(finding('FAILED_E2E_GATES')).toMatchObject({ currentCount: 0, historicalCount: 1, historicalTasks: [taskKey(h)] });
+    expect(finding('UNMET_DONE_WHEN')).toMatchObject({ currentCount: 0, historicalCount: 0 });
+
+    // Malformed criteriaUnmetCount values or extraneous fields on legacy events are rejected.
+    const bad = rows();
+    bad[1].data.unknownField = 1;
+    bad[2].data.criteriaUnmetCount = 2; // exceeds doneWhenCount (1)
+    replace(bad);
+    expect(read('status').warnings).toEqual(['Invalid events.jsonl line 2', 'Invalid events.jsonl line 3']);
+  });
 });
 
 describe('observability CLI edge cases', () => {
@@ -651,6 +786,28 @@ describe('Trace Studio', () => {
     });
     expect(read('render --repo missing').taskCount).toBe(0);
     expect(read('inbox list').decisions).toHaveLength(3);
+  });
+
+  it('surfaces UNMET_DONE_WHEN and FAILED_E2E_GATES in Trace Studio audit matrix and inspector', () => {
+    read('handoff set --task gate3 --goal verify --boundary scope --done req-a');
+    fs.writeFileSync(join(cwd, 'fail.json'), JSON.stringify({
+      appId: 'demo', artifactHash: 'e'.repeat(64), generatedAt: new Date().toISOString(), passedAllHardGates: false,
+    }));
+    read('card update --task gate3 --status ready_for_review --e2e-report fail.json --how-to-verify run', {
+      criteriaChecks: [{ criterion: 'req-a', status: 'unverified', evidence: 'pending check' }],
+    });
+    const output = read('render');
+    expect(output).toMatchObject({ integrity: 'complete', findingCount: 2 });
+    const { root } = mount(output.html);
+    expect(root.text).toContain('FAILED_E2E_GATES');
+    expect(root.text).toContain('UNMET_DONE_WHEN');
+    root.click('FAILED_E2E_GATES');
+    expect(root.text).toContain('Fix failing hard gates and attach a passing report.');
+    expect(root.text).toContain('E2E · hard gates failed · artifact hash only, no Git SHA');
+    root.click('UNMET_DONE_WHEN');
+    expect(root.text).toContain('Verify and satisfy each required doneWhen criterion.');
+    expect(root.text).toContain('criteriaUnmetCount');
+    expect(root.text).toContain('unverified');
   });
 
   it('shows snapshot-only, skew and partial coverage without inventing duration', () => {

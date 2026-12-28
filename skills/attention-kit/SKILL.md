@@ -74,6 +74,7 @@ Use `claimedChecks` for other unverified claims (up to three, 120 characters eac
 
 - `--e2e-report <path>` records the artifact hash and hard-gate result. The report has no Git SHA.
 - `--review-run <dir>` compares raw `verdict.json` bytes with the hash in `manifest.json`. A verified receipt may contain a negative verdict. Surface `integrity_mismatch` immediately.
+- On `ready_for_review` or `done`, `audit` and `trace` flag unmet (`partial`/`unverified`) required `doneWhen` criteria (`UNMET_DONE_WHEN`) and failed E2E hard gates (`FAILED_E2E_GATES`) separately from missing criteria (`UNCHECKED_DONE_WHEN`), missing receipts (`UNVERIFIED_DONE`) and hash mismatches (`INTEGRITY_MISMATCH`).
 
 Hand back four parts in order: conclusion with `[Agent Summary]`, self-reported criteria against `doneWhen`, live Git/receipt/risks with `howToVerify`, then next action with open decisions. Fold a P0 into that one question.
 On return, refresh with `card show --task <taskId> --json`. Use `liveOpenDecisionIds` and `liveGit.drift` on both card and batch reads.

@@ -67,7 +67,11 @@ export function reconcileCriteria(handoff: Handoff | undefined, card: Card) {
     return { ...(match ?? { criterion, status: 'unchecked' as const }), extra: false };
   });
   const extra = checks.filter(c => !required.includes(c.criterion)).map(c => ({ ...c, extra: true }));
-  return { criteriaStatus: [...matched, ...extra], unmatchedCount: matched.filter(c => c.status === 'unchecked').length };
+  return {
+    criteriaStatus: [...matched, ...extra],
+    unmatchedCount: matched.filter(c => c.status === 'unchecked').length,
+    unmetCount: matched.filter(c => c.status === 'partial' || c.status === 'unverified').length,
+  };
 }
 export function decisionFields(data: Input) {
   const severity = choice(data.severity, 'severity', ['P0_blocking', 'P1_batch', 'P2_fyi']);
@@ -246,12 +250,14 @@ function previous<K extends Folder>(home: string, folder: K, key: string) {
 export function cardEvent(card: Card, handoff?: Handoff) {
   const { revision, mode, facts, narrative } = card;
   const v = facts.verification;
+  const criteria = reconcileCriteria(handoff, card);
   return { event: 'card.update', data: { revision, mode, status: narrative.status, headSha: facts.headSha,
     dirtyFiles: facts.dirtyFiles, openDecisionCount: facts.openDecisionIds.length, verificationKind: v.kind,
     verificationStatus: v.kind === 'e2e_report' ? 'artifact_hash_only' : v.status,
     verificationPassed: v.kind === 'e2e_report' ? v.passedAllHardGates : null,
     claimedChecksCount: narrative.claimedChecks.length, criteriaCheckedCount: narrative.criteriaChecks.length,
-    criteriaUnmatchedCount: reconcileCriteria(handoff, card).unmatchedCount, doneWhenCount: handoff?.doneWhen.length ?? 0,
+    criteriaUnmatchedCount: criteria.unmatchedCount, criteriaUnmetCount: criteria.unmetCount,
+    doneWhenCount: handoff?.doneWhen.length ?? 0,
     handoffRevision: handoff?.revision ?? null, hasHowToVerify: !!narrative.howToVerify } } as const;
 }
 
@@ -434,12 +440,17 @@ function eventPayload(name: unknown, d: Input) {
         verificationPassed === null && (verificationKind === 'none' ? verificationStatus === 'unknown' :
           verificationStatus === 'verified_receipt' || verificationStatus === 'integrity_mismatch'), 'Invalid verification');
       const doneWhenCount = count(d.doneWhenCount, 5);
+      const criteriaCheckedCount = count(d.criteriaCheckedCount, 5);
+      const criteriaUnmatchedCount = count(d.criteriaUnmatchedCount, doneWhenCount);
+      const criteriaUnmetCount = d.criteriaUnmetCount === undefined ? undefined :
+        count(d.criteriaUnmetCount, Math.min(doneWhenCount - criteriaUnmatchedCount, criteriaCheckedCount));
       return { event: name, data: { revision: revision(), mode: mode(), status: choice(d.status, 'status',
         ['in_progress', 'blocked_on_decision', 'ready_for_review', 'paused', 'done']),
         headSha: d.headSha === null ? null : id(d.headSha, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/, 'headSha'),
         dirtyFiles: count(d.dirtyFiles), openDecisionCount: count(d.openDecisionCount),
         verificationKind, verificationStatus, verificationPassed, claimedChecksCount: count(d.claimedChecksCount, 3),
-        criteriaCheckedCount: count(d.criteriaCheckedCount, 5), criteriaUnmatchedCount: count(d.criteriaUnmatchedCount, doneWhenCount),
+        criteriaCheckedCount, criteriaUnmatchedCount,
+        ...(criteriaUnmetCount === undefined ? {} : { criteriaUnmetCount }),
         doneWhenCount, handoffRevision: d.handoffRevision === null ? null : count(d.handoffRevision, Number.MAX_SAFE_INTEGER, 1),
         hasHowToVerify: flag(d.hasHowToVerify) } } as const;
     }

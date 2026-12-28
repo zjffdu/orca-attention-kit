@@ -103,26 +103,32 @@ const rules = {
   INTEGRITY_MISMATCH: [3, 'critical', 'Review receipt hash mismatch', 'Recheck the manifest and verdict bytes.'],
   EMPTY_BOUNDARY: [1, 'warn', 'Delivery without boundaries', 'State at least one scope boundary.'],
   UNVERIFIED_DONE: [3, 'warn', 'Review or completion without a receipt', 'Bind a disk receipt on handback.'],
+  FAILED_E2E_GATES: [3, 'warn', 'E2E hard gates failed', 'Fix failing hard gates and attach a passing report.'],
   UNCHECKED_DONE_WHEN: [3, 'warn', 'Missing acceptance checks', 'Match each doneWhen criterion explicitly.'],
+  UNMET_DONE_WHEN: [3, 'warn', 'Unmet or unverified acceptance checks', 'Verify and satisfy each required doneWhen criterion.'],
   MISSING_VERIFY_HINT: [3, 'warn', 'Missing verification hint', 'Supply a short howToVerify step.'],
   REWORK_AFTER_UNVERIFIED: [3, 'warn', 'Rework after unverified review', 'Check evidence before requesting review.'],
   PROMOTION_BACKLOG: [2, 'info', 'Pending promotion proposals', 'Review proposals before applying them.'],
   P0_WAIT_STATS: [2, 'info', 'Blocking decision waits', 'Check aging blockers and response time.'],
 } as const;
 type Code = keyof typeof rules;
-type CardData = ReturnType<typeof cardEvent>['data'];
+type CardData = Extract<AttentionEvent, { event: 'card.update' }>['data'];
 function cardCodes(d: CardData) {
   const codes: Code[] = [];
   if (d.verificationStatus === 'integrity_mismatch') codes.push('INTEGRITY_MISMATCH');
   if (d.status === 'ready_for_review' || d.status === 'done') {
     if (d.verificationKind === 'none') codes.push('UNVERIFIED_DONE');
+    if (d.verificationKind === 'e2e_report' && d.verificationPassed === false) codes.push('FAILED_E2E_GATES');
     if (d.criteriaUnmatchedCount) codes.push('UNCHECKED_DONE_WHEN');
+    if (d.criteriaUnmetCount) codes.push('UNMET_DONE_WHEN');
     if (!d.hasHowToVerify) codes.push('MISSING_VERIFY_HINT');
   }
   return codes;
 }
 function verified(d: CardData) {
-  return d.verificationStatus === 'verified_receipt' || (d.verificationKind === 'e2e_report' && d.verificationPassed === true);
+  const receiptOk = d.verificationStatus === 'verified_receipt' ||
+    (d.verificationKind === 'e2e_report' && d.verificationPassed === true);
+  return receiptOk && !d.criteriaUnmatchedCount && !d.criteriaUnmetCount;
 }
 
 type SpanKind = 'agent_work' | 'human_wait' | 'review_gap' | 'rework' | 'verified_close';
