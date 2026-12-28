@@ -1,6 +1,6 @@
 ---
 name: attention-kit
-description: Use for Chat-First attention management across Orca worktrees and repositories. Run Handoff, Decision Inbox, Recovery Card, batch review, task replay and EDD audit in Orca Chat during the reversible 1-week pilot.
+description: Use for Chat-First attention management across Orca worktrees and repositories. Run Handoff, Decision Inbox, Recovery Card, batch review, task replay and EDD audit in Orca Chat during the reversible 1-week pilot. Also trigger on "看下待办", "汇总一下", "回放任务", "EDD 体检", or "通知它们继续" when reviewing cross-worktree agent decisions and cards.
 ---
 
 # Attention Kit [EXPERIMENTAL · 1-WEEK PILOT]
