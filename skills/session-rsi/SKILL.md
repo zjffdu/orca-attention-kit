@@ -19,6 +19,7 @@ Run this review **only** when the session had at least one concrete friction sig
 
 - Rework, rejected review/design, or a late verification failure (`rework`, `FAILED_*`, `STALE_*`)
 - A misclassification, scope surprise, or alignment miss (`P0_blocking`, unmet `doneWhen`)
+- A human-overridden implicit taste/design decision (a default surfaced at handback that the user explicitly corrected — never trigger on uncontested choices that were merely listed)
 - A counterintuitive technical trap or non-trivial architectural trade-off
 
 If the session was smooth with none of these signals, report **0 items to distill** and stop.
