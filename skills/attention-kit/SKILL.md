@@ -30,6 +30,7 @@ On `REVISION_CONFLICT`, re-read with `handoff show --task <taskId>` or `card sho
 
 Do not require the human to write structured prompts. Infer and draft `mode` (`delivery` for a committed outcome, `exploration` for a prototype), `boundaries`, `escalateWhen` and at least one concrete `doneWhen` criterion from the user's request and repository context before calling `handoff set --stdin --json`.
 Never start a `delivery` task with an empty `doneWhen: []` (that blinds Gate 3 criteria reconciliation). For clear requests, show a compact 3-line Handoff summary in Chat and proceed; for ambiguous or high-risk `delivery` work, run one brief pre-run alignment check before locking the Handoff.
+If a `delivery` task hits high-leverage signals (multi-module / `>= 2` steps, public contract/schema change, security/persistence or irreversible change) and the user did not explicitly request `dual-model-dev`, append a 1-line suggestion in the Gate 1 summary asking whether to run `dual-model-dev` or stay single-model. Never auto-spawn a dual-model worker silently.
 
 ```sh
 node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts handoff set --cwd "$(pwd)" --stdin --json <<'JSON'
@@ -123,7 +124,7 @@ Label options A–D in stored order. Include the recommendation and impact. Keep
 
 Use one fresh, shared `ATTENTION_HOME` outside Git for the pilot. Keep it consistent for every command. Never mix earlier trial records into the summary.
 Days 1–3 are `baseline` with usual work and metric logging only. Days 4–7 are `treatment` with Gates 1–3 and batch review.
-Assign size before starting. Match the number of S, M and L tasks in each cohort. Record human work time separately from `kitOverheadMinutes` to avoid charging it twice.
+Assign size before starting. Match the number of S, M and L tasks in each cohort. Record human work time separately from `kitOverheadMinutes` to avoid charging it twice. If a task runs `dual-model-dev`, exclude cross-model wait/review time from `kitOverheadMinutes` (count attention-kit overhead only) and keep L-task difficulty matched across cohorts.
 
 ```sh
 node /Users/jianfeng.zhang/Documents/Zhangyichi/orca-attention-kit/src/cli.ts metric log --cwd "$(pwd)" --stdin --json <<'JSON'

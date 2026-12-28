@@ -55,6 +55,7 @@ Route each surviving candidate strictly in this priority order:
    - `AGENTS.md`: minimal pre-edit redlines + pointers to code/tests (never repeat test assertions verbatim)
 4. **Context / Trade-off Memory (non-gate)**: `DESIGN.md` or ADR for *Why*, non-goals, and explicitly labeled `Assumed` evolution ideas.
 5. **Cross-repo personal habits**: recommend `/learn` rather than polluting a single repo.
+6. **Target-repo write boundary**: default write scope is strictly the **current target repository** being worked on. If a candidate targets a shared cross-repo kit or global skill (e.g., `orca-attention-kit`, `~/.agents/skills/*`, `~/.gemini/skills/*`) during a project task, label it `[SHARED-KIT PROPOSAL]` and output it as a separate proposal only — never edit shared kit/skill repositories as a side effect of a project session.
 
 **Degraded-mode honesty**: if time constraints force documenting something that belongs in 1.0, mark it explicitly as `[TODO: harden in CLI/test]` rather than presenting it as closed.
 
